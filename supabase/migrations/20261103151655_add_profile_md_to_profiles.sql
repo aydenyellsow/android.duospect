@@ -1,0 +1,1 @@
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS profile_md TEXT DEFAULT '' NOT NULL;

@@ -1,0 +1,28 @@
+name = "mcp"
+main = "src/index.ts"
+compatibility_date = "2026-11-29"
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.1
+
+[vars]
+SUPABASE_URL = "https://nfbjrsllqknjrmmdagrz.supabase.co"
+SUPABASE_ANON_KEY = "sb_publishable_61jYFvYq_Ynq4DCL5eh-Iw_ZFstiA-C"
+AUTH_PAGE_URL = "https://duospect.pages.dev"
+SERVER_BASE_URL = "https://mcp.duospect.workers.dev"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SessionCoordinator"]
+
+[[migrations]]
+tag = "v2"
+deleted_classes = ["SessionCoordinator"]

@@ -1,0 +1,177 @@
+package com.example
+
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.browser.customtabs.CustomTabsIntent
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.api.OkHttpDuospectApi
+import com.example.data.auth.KeystoreEncryptedSessionStore
+import com.example.data.auth.OAuthManager
+import com.example.data.repo.DuospectRepository
+import com.example.ui.AuthUiState
+import com.example.ui.DuospectViewModel
+import com.example.ui.components.EntryBottomSheets
+import com.example.ui.screens.SignInScreen
+import com.example.ui.screens.TimelineScreen
+import com.example.ui.theme.DuospectTheme
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: DuospectViewModel by viewModels {
+        DuospectViewModelFactory(applicationContext)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
+        super.onCreate(savedInstanceState)
+
+        handleIncomingIntent(intent)
+
+        setContent {
+            DuospectTheme {
+                val authState by viewModel.authState.collectAsStateWithLifecycle()
+                val authError by viewModel.authError.collectAsStateWithLifecycle()
+                val timelineState by viewModel.timelineState.collectAsStateWithLifecycle()
+                val sheetState by viewModel.sheetState.collectAsStateWithLifecycle()
+
+                when (val auth = authState) {
+                    is AuthUiState.SignedOut, is AuthUiState.SigningIn -> {
+                        SignInScreen(
+                            isSigningIn = auth is AuthUiState.SigningIn,
+                            errorMessage = authError,
+                            onSignInClick = {
+                                viewModel.startSignIn { uri -> launchOAuthBrowser(uri) }
+                            },
+                            onDismissError = viewModel::dismissAuthError
+                        )
+                    }
+
+                    is AuthUiState.SignedIn -> {
+                        val viewportState by viewModel.viewportState.collectAsStateWithLifecycle()
+                        TimelineScreen(
+                            state = timelineState,
+                            viewportState = viewportState,
+                            profile = auth.profile,
+                            onViewportMeasured = viewModel::onViewportMeasured,
+                            onViewportGestureUpdate = viewModel::onViewportGestureUpdate,
+                            onJumpToNow = viewModel::jumpToNow,
+                            onZoomByFactor = viewModel::zoomByFactor,
+                            onScrollByViewportFraction = viewModel::scrollByViewportFraction,
+                            onRefresh = { viewModel.refreshTimeline(refreshSpaces = true) },
+                            onNewEntryClick = viewModel::openNewEntrySheet,
+                            onEntryClick = viewModel::openEntryDetail,
+                            onAmbiguousCandidatesClick = viewModel::openCandidatePicker,
+                            onSignOut = viewModel::signOut,
+                            onDismissNotice = viewModel::dismissNotice
+                        )
+
+                        EntryBottomSheets(
+                            sheetState = sheetState,
+                            spaces = timelineState.spaces,
+                            currentUserId = auth.profile?.id ?: auth.userId,
+                            zoneId = timelineState.zoneId,
+                            onDismiss = viewModel::closeSheet,
+                            onCandidateSelected = viewModel::openEntryDetail,
+                            onEditRequested = viewModel::openEditFromDetail,
+                            onDeleteConfirmed = viewModel::deleteEntry,
+                            onSpaceSelected = viewModel::onFormSpaceSelected,
+                            onRetryActions = viewModel::retryLoadActions,
+                            onUpdateForm = viewModel::updateForm,
+                            onSubmitForm = viewModel::submitForm
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val data = intent?.data
+        if (!isOAuthCallbackUri(data)) {
+            viewModel.onResumeWithoutOAuthCallback()
+        }
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (isOAuthCallbackUri(data)) {
+            // Clear data so onResume does not re-process or misclassify it
+            setIntent(Intent(intent).apply { setData(null) })
+            viewModel.onOAuthCallback(data)
+        }
+    }
+
+    private fun isOAuthCallbackUri(uri: Uri?): Boolean {
+        if (uri == null) return false
+        return uri.scheme == "duospect" && uri.host == "oauth" && uri.path?.startsWith("/callback") == true
+    }
+
+    private fun launchOAuthBrowser(uri: Uri) {
+        try {
+            val customTabsIntent = CustomTabsIntent.Builder()
+                .setShowTitle(true)
+                .build()
+            customTabsIntent.launchUrl(this, uri)
+        } catch (_: ActivityNotFoundException) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, uri))
+            } catch (_: Exception) {
+                viewModel.onResumeWithoutOAuthCallback()
+            }
+        }
+    }
+}
+
+private class DuospectViewModelFactory(
+    private val context: android.content.Context
+) : ViewModelProvider.Factory {
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T {
+        val httpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .build()
+
+        val sessionStore = KeystoreEncryptedSessionStore(context.applicationContext)
+        val oauthManager = OAuthManager(
+            httpClient = httpClient,
+            sessionStore = sessionStore,
+            apiBaseUrl = BuildConfig.DUOSPECT_API_BASE_URL,
+            fallbackAuthBaseUrl = BuildConfig.DUOSPECT_AUTH_BASE_URL,
+            redirectUri = BuildConfig.DUOSPECT_OAUTH_REDIRECT_URI
+        )
+        val api = OkHttpDuospectApi(
+            httpClient = httpClient,
+            baseUrl = BuildConfig.DUOSPECT_API_BASE_URL,
+            tokenProvider = { force -> oauthManager.getValidAccessToken(forceRefresh = force) }
+        )
+        val repository = DuospectRepository(api)
+        return DuospectViewModel(
+            oauthManager = oauthManager,
+            repository = repository
+        ) as T
+    }
+}
