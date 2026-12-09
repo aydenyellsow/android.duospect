@@ -37,6 +37,7 @@ import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material.icons.outlined.ZoomOut
 import androidx.compose.material3.Button
@@ -85,6 +86,7 @@ import com.example.ui.components.FrostedGlassMode
 import com.example.ui.components.FrostedPillSurface
 import com.example.ui.components.SpaceSelectorSheet
 import com.example.ui.components.TimelineCanvas
+import com.example.ui.components.TimelineHeaderScrollState
 import com.example.ui.components.rememberTimelineBackdropState
 import com.example.ui.theme.DuospectColors
 import com.example.ui.theme.DuospectMotion
@@ -122,6 +124,10 @@ fun TimelineScreen(
     onDismissNotice: () -> Unit,
     onOpenActionManager: () -> Unit = {},
     onOpenSpaceManager: () -> Unit = {},
+    onSearchClick: () -> Unit = {},
+    headerScrollState: TimelineHeaderScrollState = remember {
+        TimelineHeaderScrollState(viewportState.topTimeMs, viewportState.visibleDurationMs())
+    },
     frostedGlassMode: FrostedGlassMode = FrostedGlassMode.AUTO
 ) {
     var showAccountSheet by remember { mutableStateOf(false) }
@@ -151,7 +157,11 @@ fun TimelineScreen(
                 // Top area: soft Space-colored continuous field below the status-bar inset
                 DailySummaryBar(
                     summary = state.dailySummary,
-                    headerHeight = headerHeight
+                    headerHeight = headerHeight,
+                    prevDaySummary = state.prevDaySummary,
+                    nextDaySummary = state.nextDaySummary,
+                    zoneId = state.zoneId,
+                    headerScrollState = headerScrollState
                 )
 
             if (!state.noticeMessage.isNullOrBlank()) {
@@ -245,6 +255,8 @@ fun TimelineScreen(
                             onAccessibleScrollFraction = onScrollByViewportFraction,
                             onJumpToNow = onJumpToNow,
                             backdropState = backdropState,
+                            headerScrollState = headerScrollState,
+                            highlightedItemId = state.highlightedItemId,
                             modifier = Modifier.fillMaxSize()
                         )
 
@@ -305,7 +317,7 @@ fun TimelineScreen(
                             }
                         }
 
-                        // Floating slot above circular bottom controls for animated "Back to now"
+                        // Floating slot above search + circular bottom controls for animated "Back to now"
                         BackToNowFloatingPill(
                             visible = showBackToNow,
                             backdropState = backdropState,
@@ -314,17 +326,19 @@ fun TimelineScreen(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .navigationBarsPadding()
-                                .padding(bottom = 76.dp)
+                                .padding(bottom = if (hasSpaces) 132.dp else 76.dp)
                                 .zIndex(2f)
                         )
                     }
                 }
 
-                // Floating circular frosted controls over the timeline: Profile (left) | Spaces (centered) | New entry (right)
+                // Floating frosted controls over the timeline: Search bar + Profile (left) | Spaces (centered) | New entry (right)
                 FloatingTimelineControls(
+                    showSearchButton = hasSpaces,
                     showNewEntryButton = hasSpaces,
                     backdropState = backdropState,
                     useBackdropBlur = useBackdropBlur,
+                    onSearchClick = onSearchClick,
                     onProfileClick = { showAccountSheet = true },
                     onSpacesClick = { showSpaceSelectorSheet = true },
                     onNewEntryClick = onNewEntryClick,
@@ -678,9 +692,11 @@ private fun BackToNowFloatingPill(
 
 @Composable
 private fun FloatingTimelineControls(
+    showSearchButton: Boolean,
     showNewEntryButton: Boolean,
     backdropState: com.example.ui.components.TimelineBackdropState?,
     useBackdropBlur: Boolean,
+    onSearchClick: () -> Unit,
     onProfileClick: () -> Unit,
     onSpacesClick: () -> Unit,
     onNewEntryClick: () -> Unit,
@@ -689,91 +705,141 @@ private fun FloatingTimelineControls(
     val controlDiameter = 52.dp
     val iconSize = 22.dp
     val spacesLabel = stringResource(R.string.spaces)
-    Box(
+    val searchLabel = stringResource(R.string.search_entries)
+
+    Column(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 12.dp)
-            .testTag("bottom_controls_bar")
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Left: circular frosted Profile control
-        FrostedCircleButton(
-            onClick = onProfileClick,
-            backdropState = backdropState,
-            useBackdropBlur = useBackdropBlur,
-            accessibilityLabel = stringResource(R.string.profile),
-            diameter = controlDiameter,
-            borderColor = DuospectColors.BorderMuted.copy(alpha = 0.85f),
-            modifier = Modifier
-                .align(Alignment.CenterStart)
-                .testTag("account_button")
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.PersonOutline,
-                contentDescription = null,
-                tint = DuospectColors.TextPrimary,
-                modifier = Modifier.size(iconSize)
-            )
-        }
-
-        // Center: rounded frosted Spaces pill (layers icon + visible "Spaces" text)
-        FrostedPillSurface(
-            onClick = onSpacesClick,
-            backdropState = backdropState,
-            useBackdropBlur = useBackdropBlur,
-            shape = CircleShape,
-            borderColor = DuospectColors.BorderStrong.copy(alpha = 0.85f),
-            shadowElevation = 5.dp,
-            modifier = Modifier
-                .align(Alignment.Center)
-                .height(controlDiameter)
-                .defaultMinSize(minWidth = controlDiameter, minHeight = controlDiameter)
-                .semantics {
-                    contentDescription = spacesLabel
-                }
-                .testTag("spaces_selector_button")
-        ) {
-            Row(
+        if (showSearchButton) {
+            FrostedPillSurface(
+                onClick = onSearchClick,
+                backdropState = backdropState,
+                useBackdropBlur = useBackdropBlur,
+                shape = CircleShape,
+                borderColor = DuospectColors.BorderStrong.copy(alpha = 0.80f),
+                shadowElevation = 4.dp,
                 modifier = Modifier
-                    .height(controlDiameter)
-                    .padding(horizontal = 18.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .semantics {
+                        contentDescription = searchLabel
+                    }
+                    .testTag("search_entries_button")
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.Layers,
-                    contentDescription = null,
-                    tint = DuospectColors.TextPrimary,
-                    modifier = Modifier.size(iconSize)
-                )
-                Text(
-                    text = spacesLabel,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = DuospectColors.TextPrimary,
-                    maxLines = 1
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .padding(horizontal = 18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Search,
+                        contentDescription = null,
+                        tint = DuospectColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = searchLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = DuospectColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
 
-        // Right: circular frosted New entry calendar-plus control (equal height, icon size, frost, vertical alignment)
-        if (showNewEntryButton) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("bottom_controls_bar")
+        ) {
+            // Left: circular frosted Profile control
             FrostedCircleButton(
-                onClick = onNewEntryClick,
+                onClick = onProfileClick,
                 backdropState = backdropState,
                 useBackdropBlur = useBackdropBlur,
-                accessibilityLabel = stringResource(R.string.new_entry),
+                accessibilityLabel = stringResource(R.string.profile),
                 diameter = controlDiameter,
-                borderColor = DuospectColors.BorderContrast.copy(alpha = 0.55f),
+                borderColor = DuospectColors.BorderMuted.copy(alpha = 0.85f),
                 modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .testTag("new_entry_button")
+                    .align(Alignment.CenterStart)
+                    .testTag("account_button")
             ) {
                 Icon(
-                    imageVector = DuospectIcons.CalendarPlus,
+                    imageVector = Icons.Outlined.PersonOutline,
                     contentDescription = null,
                     tint = DuospectColors.TextPrimary,
                     modifier = Modifier.size(iconSize)
                 )
+            }
+
+            // Center: rounded frosted Spaces pill (layers icon + visible "Spaces" text)
+            FrostedPillSurface(
+                onClick = onSpacesClick,
+                backdropState = backdropState,
+                useBackdropBlur = useBackdropBlur,
+                shape = CircleShape,
+                borderColor = DuospectColors.BorderStrong.copy(alpha = 0.85f),
+                shadowElevation = 5.dp,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .height(controlDiameter)
+                    .defaultMinSize(minWidth = controlDiameter, minHeight = controlDiameter)
+                    .semantics {
+                        contentDescription = spacesLabel
+                    }
+                    .testTag("spaces_selector_button")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .height(controlDiameter)
+                        .padding(horizontal = 18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Layers,
+                        contentDescription = null,
+                        tint = DuospectColors.TextPrimary,
+                        modifier = Modifier.size(iconSize)
+                    )
+                    Text(
+                        text = spacesLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = DuospectColors.TextPrimary,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            // Right: circular frosted New entry calendar-plus control (equal height, icon size, frost, vertical alignment)
+            if (showNewEntryButton) {
+                FrostedCircleButton(
+                    onClick = onNewEntryClick,
+                    backdropState = backdropState,
+                    useBackdropBlur = useBackdropBlur,
+                    accessibilityLabel = stringResource(R.string.new_entry),
+                    diameter = controlDiameter,
+                    borderColor = DuospectColors.BorderContrast.copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .testTag("new_entry_button")
+                ) {
+                    Icon(
+                        imageVector = DuospectIcons.CalendarPlus,
+                        contentDescription = null,
+                        tint = DuospectColors.TextPrimary,
+                        modifier = Modifier.size(iconSize)
+                    )
+                }
             }
         }
     }

@@ -479,6 +479,100 @@ object DailySummaryEngine {
         return dr < 0.004f && dg < 0.004f && db < 0.004f
     }
 
+    fun normalizeGradientStops(stops: List<DailyGradientStop>): List<DailyGradientStop> {
+        val bg = DuospectColors.Background
+        if (stops.isEmpty()) {
+            return listOf(DailyGradientStop(0f, bg), DailyGradientStop(1f, bg))
+        }
+        val sorted = stops.map { DailyGradientStop(it.fraction.coerceIn(0f, 1f), it.color) }
+            .sortedBy { it.fraction }
+        val out = ArrayList<DailyGradientStop>(sorted.size + 2)
+        if (sorted.first().fraction > 0.0001f) {
+            out.add(DailyGradientStop(0f, sorted.first().color))
+        }
+        for (s in sorted) {
+            if (out.isEmpty() || abs(out.last().fraction - s.fraction) > 0.0001f) {
+                out.add(s)
+            }
+        }
+        if (out.last().fraction < 0.9999f) {
+            out.add(DailyGradientStop(1f, out.last().color))
+        }
+        if (out.size == 1) {
+            out.add(DailyGradientStop(1f, out[0].color))
+        }
+        return out
+    }
+
+    fun evaluateGradientColorAt(stops: List<DailyGradientStop>, fraction: Float): Color {
+        if (stops.isEmpty()) return DuospectColors.Background
+        val x = fraction.coerceIn(0f, 1f)
+        if (stops.size == 1 || x <= stops.first().fraction) return stops.first().color
+        if (x >= stops.last().fraction) return stops.last().color
+
+        var lo = 0
+        var hi = stops.lastIndex
+        while (lo + 1 < hi) {
+            val mid = (lo + hi) ushr 1
+            if (stops[mid].fraction <= x) {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        val a = stops[lo]
+        val b = stops[hi]
+        val span = b.fraction - a.fraction
+        if (span <= 1e-6f) return a.color
+        val t = ((x - a.fraction) / span).coerceIn(0f, 1f)
+        return lerp(a.color, b.color, t)
+    }
+
+    /**
+     * Smoothly blends two compressed stop lists of potentially different lengths by merging the
+     * sorted union of stop coordinates and evaluating each list piecewise-linearly at every stop.
+     */
+    fun blendGradientStops(
+        stopsA: List<DailyGradientStop>,
+        stopsB: List<DailyGradientStop>,
+        fraction: Float
+    ): List<DailyGradientStop> {
+        val f = fraction.coerceIn(0f, 1f)
+        val normA = normalizeGradientStops(stopsA)
+        val normB = normalizeGradientStops(stopsB)
+        if (f <= 0.001f) return normA
+        if (f >= 0.999f) return normB
+
+        val merged = ArrayList<DailyGradientStop>(normA.size + normB.size)
+        var i = 0
+        var j = 0
+        var lastX = -1f
+        while (i < normA.size || j < normB.size) {
+            val x = when {
+                i >= normA.size -> normB[j++].fraction
+                j >= normB.size -> normA[i++].fraction
+                normA[i].fraction < normB[j].fraction - 0.0001f -> normA[i++].fraction
+                normB[j].fraction < normA[i].fraction - 0.0001f -> normB[j++].fraction
+                else -> {
+                    val v = normA[i].fraction
+                    i++
+                    j++
+                    v
+                }
+            }
+            if (lastX < 0f || x - lastX > 0.0001f) {
+                val cA = evaluateGradientColorAt(normA, x)
+                val cB = evaluateGradientColorAt(normB, x)
+                merged.add(DailyGradientStop(x, lerp(cA, cB, f)))
+                lastX = x
+            }
+        }
+        if (merged.size == 1) {
+            merged.add(DailyGradientStop(1f, merged[0].color))
+        }
+        return merged
+    }
+
     private fun buildModeSummary(
         mode: EntryMode,
         spans: List<Pair<Long, Long>>,

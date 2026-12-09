@@ -22,6 +22,7 @@ import com.example.domain.ActionValidator
 import com.example.domain.ActionValueDefaults
 import com.example.domain.DailySummaryEngine
 import com.example.domain.DailySummaryState
+import com.example.domain.EntrySearchEngine
 import com.example.domain.EntryValidator
 import com.example.domain.SpaceBlock
 import com.example.domain.SpaceBlockEngine
@@ -44,12 +45,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
@@ -114,6 +117,15 @@ class DuospectViewModel(
     private val _spaceManagerState = MutableStateFlow<SpaceManagerState>(SpaceManagerState.Closed)
     val spaceManagerState: StateFlow<SpaceManagerState> = _spaceManagerState.asStateFlow()
 
+    private val _searchState = MutableStateFlow(
+        EntrySearchUiState(
+            anchorDate = initialDate,
+            startDate = initialDate.minusDays(3),
+            endDate = initialDate.plusDays(3)
+        )
+    )
+    val searchState: StateFlow<EntrySearchUiState> = _searchState.asStateFlow()
+
     private val actionsCache = mutableMapOf<String, List<ActionItem>>()
     private var windowLoadJob: Job? = null
     private var prefetchJob: Job? = null
@@ -122,9 +134,12 @@ class DuospectViewModel(
     private var batchActionsJob: Job? = null
     private var managerActionsLoadJob: Job? = null
     private var spaceDetailLoadJob: Job? = null
+    private var searchLoadJob: Job? = null
     private var windowGeneration: Long = 0L
     private var jumpRequestSeq: Long = 0L
     private var viewportCommandSeq: Long = 0L
+    private var searchSessionSeq: Long = 0L
+    private var pendingHighlightEntryId: String? = null
     private var lastLoadedStartChunk: Long? = null
     private var lastLoadedEndChunk: Long? = null
     private var activeLoadChunkRange: LongRange? = null
@@ -134,12 +149,20 @@ class DuospectViewModel(
     private var lastDisplayBuildModes: Map<String, SpaceDisplayMode>? = null
     private var lastBuiltDisplayItems: List<TimelineDisplayItem> = emptyList()
 
-    private var lastSummaryDate: LocalDate? = null
     private var lastSummaryZoneId: ZoneId? = null
     private var lastSummaryRecordsRef: List<TimelineRecord>? = null
     private var lastSummaryIncludedSpaces: Set<String>? = null
     private var lastSummaryColors: Map<String, SpaceColorPalette>? = null
-    private var lastComputedSummary: DailySummaryState? = null
+    private val cachedSummariesByDate = HashMap<LocalDate, DailySummaryState>()
+
+    private data class LoadedSearchRangeKey(
+        val startDate: LocalDate,
+        val endDate: LocalDate,
+        val zoneId: ZoneId,
+        val spaceIds: Set<String>
+    )
+
+    private var completedSearchRangeKey: LoadedSearchRangeKey? = null
 
     init {
         if (oauthManager.hasActiveSession()) {
@@ -205,6 +228,7 @@ class DuospectViewModel(
         batchActionsJob?.cancel()
         managerActionsLoadJob?.cancel()
         spaceDetailLoadJob?.cancel()
+        searchLoadJob?.cancel()
         oauthManager.signOut()
         viewModelScope.launch { clearTimelineMemory() }
         _authError.value = null
@@ -288,20 +312,22 @@ class DuospectViewModel(
         }
         lastTravelDirection = dir
         val dayLoaded = isDayFullyLoaded(topDate, zoneId)
-        val summary = computeDailySummaryMemoized(
-            date = topDate,
+        val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
+            activeDate = topDate,
             zoneId = zoneId,
             records = current.records,
             spaceModes = current.spaceModes,
             spaceColorsById = current.spaceColorsById,
-            isLoading = current.isLoading || !dayLoaded,
+            activeIsLoading = current.isLoading || !dayLoaded,
             hasError = current.errorMessage != null
         )
         _timelineState.update {
             it.copy(
                 zoneId = zoneId,
                 activeDate = topDate,
-                dailySummary = summary
+                dailySummary = curSum,
+                prevDaySummary = prevSum,
+                nextDaySummary = nextSum
             )
         }
         if (_authState.value is AuthUiState.SignedIn && !dayLoaded) {
@@ -324,18 +350,21 @@ class DuospectViewModel(
         )
         val dayLoaded = isDayFullyLoaded(date, zoneId)
         _timelineState.update { st ->
+            val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
+                activeDate = date,
+                zoneId = zoneId,
+                records = st.records,
+                spaceModes = st.spaceModes,
+                spaceColorsById = st.spaceColorsById,
+                activeIsLoading = !dayLoaded,
+                hasError = st.errorMessage != null
+            )
             st.copy(
                 zoneId = zoneId,
                 activeDate = date,
-                dailySummary = computeDailySummaryMemoized(
-                    date = date,
-                    zoneId = zoneId,
-                    records = st.records,
-                    spaceModes = st.spaceModes,
-                    spaceColorsById = st.spaceColorsById,
-                    isLoading = !dayLoaded,
-                    hasError = st.errorMessage != null
-                )
+                dailySummary = curSum,
+                prevDaySummary = prevSum,
+                nextDaySummary = nextSum
             )
         }
         scheduleWindowLoadIfNeeded(debounceMs = 0L, direction = dir)
@@ -391,18 +420,21 @@ class DuospectViewModel(
         )
         val dayLoaded = isDayFullyLoaded(targetDate, zoneId)
         _timelineState.update { st ->
+            val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
+                activeDate = targetDate,
+                zoneId = zoneId,
+                records = st.records,
+                spaceModes = st.spaceModes,
+                spaceColorsById = st.spaceColorsById,
+                activeIsLoading = !dayLoaded,
+                hasError = st.errorMessage != null
+            )
             st.copy(
                 zoneId = zoneId,
                 activeDate = targetDate,
-                dailySummary = computeDailySummaryMemoized(
-                    date = targetDate,
-                    zoneId = zoneId,
-                    records = st.records,
-                    spaceModes = st.spaceModes,
-                    spaceColorsById = st.spaceColorsById,
-                    isLoading = !dayLoaded,
-                    hasError = st.errorMessage != null
-                )
+                dailySummary = curSum,
+                prevDaySummary = prevSum,
+                nextDaySummary = nextSum
             )
         }
         val reqStart = min(targetTop - DuospectRepository.DEFAULT_BUFFER_MS, dayStart)
@@ -433,20 +465,29 @@ class DuospectViewModel(
                 (updatedModes[sp.id] ?: SpaceDisplayMode.ON) == SpaceDisplayMode.OFF
             }
             val dayLoaded = isDayFullyLoaded(st.activeDate, st.zoneId)
-            val summary = computeDailySummaryMemoized(
-                date = st.activeDate,
+            val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
+                activeDate = st.activeDate,
                 zoneId = st.zoneId,
                 records = st.records,
                 spaceModes = updatedModes,
                 spaceColorsById = st.spaceColorsById,
-                isLoading = st.isLoading || !dayLoaded,
+                activeIsLoading = st.isLoading || !dayLoaded,
                 hasError = st.errorMessage != null
             )
+            val updatedHighlight = if (mode == SpaceDisplayMode.OFF && st.highlightedItemId != null) {
+                val hl = displayItems.any { it.id == st.highlightedItemId }
+                if (hl) st.highlightedItemId else null
+            } else {
+                st.highlightedItemId
+            }
             st.copy(
                 spaceModes = updatedModes,
                 displayItems = displayItems,
                 allSpacesHidden = allHidden,
-                dailySummary = summary
+                dailySummary = curSum,
+                prevDaySummary = prevSum,
+                nextDaySummary = nextSum,
+                highlightedItemId = updatedHighlight
             )
         }
     }
@@ -609,20 +650,23 @@ class DuospectViewModel(
 
         _timelineState.update { st ->
             val dayAlreadyLoaded = !forceReloadVisible && isDayFullyLoaded(activeDate, zoneId)
+            val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
+                activeDate = activeDate,
+                zoneId = zoneId,
+                records = st.records,
+                spaceModes = st.spaceModes,
+                spaceColorsById = st.spaceColorsById,
+                activeIsLoading = !dayAlreadyLoaded,
+                hasError = false
+            )
             st.copy(
                 zoneId = zoneId,
                 activeDate = activeDate,
                 isLoading = true,
                 errorMessage = null,
-                dailySummary = computeDailySummaryMemoized(
-                    date = activeDate,
-                    zoneId = zoneId,
-                    records = st.records,
-                    spaceModes = st.spaceModes,
-                    spaceColorsById = st.spaceColorsById,
-                    isLoading = !dayAlreadyLoaded,
-                    hasError = false
-                )
+                dailySummary = curSum,
+                prevDaySummary = prevSum,
+                nextDaySummary = nextSum
             )
         }
 
@@ -715,6 +759,19 @@ class DuospectViewModel(
                 val spaceColors = SpaceColorHelper.buildColorMap(snapshot.spaces)
                 _timelineState.update { st ->
                     val dayLoaded = isDayFullyLoaded(st.activeDate, st.zoneId)
+                    val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
+                        activeDate = st.activeDate,
+                        zoneId = st.zoneId,
+                        records = snapshot.records,
+                        spaceModes = resolvedModes,
+                        spaceColorsById = spaceColors,
+                        activeIsLoading = !dayLoaded,
+                        hasError = snapshot.visibleAllFailedError != null
+                    )
+                    val resolvedHighlight = resolveHighlightItemId(
+                        displayItems = displayItems,
+                        existingHighlightId = st.highlightedItemId
+                    )
                     st.copy(
                         isLoading = false,
                         spaces = snapshot.spaces,
@@ -723,15 +780,10 @@ class DuospectViewModel(
                         displayItems = displayItems,
                         allSpacesHidden = allHidden,
                         spaceColorsById = spaceColors,
-                        dailySummary = computeDailySummaryMemoized(
-                            date = st.activeDate,
-                            zoneId = st.zoneId,
-                            records = snapshot.records,
-                            spaceModes = resolvedModes,
-                            spaceColorsById = spaceColors,
-                            isLoading = !dayLoaded,
-                            hasError = snapshot.visibleAllFailedError != null
-                        ),
+                        dailySummary = curSum,
+                        prevDaySummary = prevSum,
+                        nextDaySummary = nextSum,
+                        highlightedItemId = resolvedHighlight,
                         actionsBySpace = bySpace,
                         actionColorsById = colorsById,
                         partialFailures = snapshot.visibleFailures,
@@ -757,7 +809,17 @@ class DuospectViewModel(
                 lastDisplayBuildRecordsRef = null
                 lastDisplayBuildModes = null
                 lastBuiltDisplayItems = emptyList()
+                pendingHighlightEntryId = null
                 _timelineState.update { st ->
+                    val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
+                        activeDate = st.activeDate,
+                        zoneId = st.zoneId,
+                        records = emptyList(),
+                        spaceModes = emptyMap(),
+                        spaceColorsById = emptyMap(),
+                        activeIsLoading = false,
+                        hasError = false
+                    )
                     st.copy(
                         isLoading = false,
                         spaces = emptyList(),
@@ -766,15 +828,10 @@ class DuospectViewModel(
                         displayItems = emptyList(),
                         allSpacesHidden = false,
                         spaceColorsById = emptyMap(),
-                        dailySummary = computeDailySummaryMemoized(
-                            date = st.activeDate,
-                            zoneId = st.zoneId,
-                            records = emptyList(),
-                            spaceModes = emptyMap(),
-                            spaceColorsById = emptyMap(),
-                            isLoading = false,
-                            hasError = false
-                        ),
+                        dailySummary = curSum,
+                        prevDaySummary = prevSum,
+                        nextDaySummary = nextSum,
+                        highlightedItemId = null,
                         actionsBySpace = emptyMap(),
                         actionColorsById = emptyMap(),
                         partialFailures = emptyList(),
@@ -786,18 +843,21 @@ class DuospectViewModel(
 
             is WindowTimelineSnapshot.SpacesFailure -> {
                 _timelineState.update { st ->
+                    val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
+                        activeDate = st.activeDate,
+                        zoneId = st.zoneId,
+                        records = st.records,
+                        spaceModes = st.spaceModes,
+                        spaceColorsById = st.spaceColorsById,
+                        activeIsLoading = false,
+                        hasError = true
+                    )
                     st.copy(
                         isLoading = false,
                         errorMessage = snapshot.message,
-                        dailySummary = computeDailySummaryMemoized(
-                            date = st.activeDate,
-                            zoneId = st.zoneId,
-                            records = st.records,
-                            spaceModes = st.spaceModes,
-                            spaceColorsById = st.spaceColorsById,
-                            isLoading = false,
-                            hasError = true
-                        )
+                        dailySummary = curSum,
+                        prevDaySummary = prevSum,
+                        nextDaySummary = nextSum
                     )
                 }
             }
@@ -818,15 +878,15 @@ class DuospectViewModel(
         return built
     }
 
-    private fun computeDailySummaryMemoized(
-        date: LocalDate,
+    private fun computeAdjacentSummariesMemoized(
+        activeDate: LocalDate,
         zoneId: ZoneId,
         records: List<TimelineRecord>,
         spaceModes: Map<String, SpaceDisplayMode>,
         spaceColorsById: Map<String, SpaceColorPalette>,
-        isLoading: Boolean,
+        activeIsLoading: Boolean,
         hasError: Boolean
-    ): DailySummaryState {
+    ): Triple<DailySummaryState, DailySummaryState, DailySummaryState> {
         // Normalize space inclusion (ON and BLOCK are equivalent for gradient and totals; OFF is excluded).
         val includedSpaces = buildSet {
             for (rec in records) {
@@ -840,36 +900,73 @@ class DuospectViewModel(
             }
         }
 
-        val cached = lastComputedSummary
-        if (cached != null &&
-            lastSummaryDate == date &&
-            lastSummaryZoneId == zoneId &&
-            lastSummaryRecordsRef === records &&
-            lastSummaryIncludedSpaces == includedSpaces &&
-            lastSummaryColors == spaceColorsById
+        if (lastSummaryZoneId != zoneId ||
+            lastSummaryRecordsRef !== records ||
+            lastSummaryIncludedSpaces != includedSpaces ||
+            lastSummaryColors != spaceColorsById
         ) {
-            return if (cached.isLoading == isLoading && cached.hasError == hasError) {
-                cached
-            } else {
-                cached.copy(isLoading = isLoading, hasError = hasError)
+            cachedSummariesByDate.clear()
+            lastSummaryZoneId = zoneId
+            lastSummaryRecordsRef = records
+            lastSummaryIncludedSpaces = includedSpaces
+            lastSummaryColors = spaceColorsById
+        }
+
+        fun getForDate(date: LocalDate, isLoadingFlag: Boolean, hasErrFlag: Boolean): DailySummaryState {
+            val cached = cachedSummariesByDate[date]
+            if (cached != null) {
+                return if (cached.isLoading == isLoadingFlag && cached.hasError == hasErrFlag) {
+                    cached
+                } else {
+                    cached.copy(isLoading = isLoadingFlag, hasError = hasErrFlag)
+                }
+            }
+            val computed = DailySummaryEngine.compute(
+                date = date,
+                zoneId = zoneId,
+                records = records,
+                spaceModes = spaceModes,
+                isLoading = isLoadingFlag,
+                hasError = hasErrFlag,
+                spaceColorsById = spaceColorsById
+            )
+            cachedSummariesByDate[date] = computed
+            return computed
+        }
+
+        val prevDate = activeDate.minusDays(1)
+        val nextDate = activeDate.plusDays(1)
+        val prevLoaded = isDayFullyLoaded(prevDate, zoneId)
+        val nextLoaded = isDayFullyLoaded(nextDate, zoneId)
+        return Triple(
+            getForDate(prevDate, !prevLoaded, false),
+            getForDate(activeDate, activeIsLoading, hasError),
+            getForDate(nextDate, !nextLoaded, false)
+        )
+    }
+
+    private fun resolveHighlightItemId(
+        displayItems: List<TimelineDisplayItem>,
+        existingHighlightId: String?
+    ): String? {
+        val pendingId = pendingHighlightEntryId ?: return existingHighlightId
+        for (item in displayItems) {
+            when (item) {
+                is TimelineDisplayItem.Entry -> {
+                    if (item.record.spaceEntry.entry.id == pendingId) {
+                        pendingHighlightEntryId = null
+                        return item.id
+                    }
+                }
+                is TimelineDisplayItem.Block -> {
+                    if (item.block.records.any { it.spaceEntry.entry.id == pendingId }) {
+                        pendingHighlightEntryId = null
+                        return item.id
+                    }
+                }
             }
         }
-        val computed = DailySummaryEngine.compute(
-            date = date,
-            zoneId = zoneId,
-            records = records,
-            spaceModes = spaceModes,
-            isLoading = isLoading,
-            hasError = hasError,
-            spaceColorsById = spaceColorsById
-        )
-        lastSummaryDate = date
-        lastSummaryZoneId = zoneId
-        lastSummaryRecordsRef = records
-        lastSummaryIncludedSpaces = includedSpaces
-        lastSummaryColors = spaceColorsById
-        lastComputedSummary = computed
-        return computed
+        return existingHighlightId
     }
 
     private fun currentAccountKey(): String {
@@ -884,18 +981,21 @@ class DuospectViewModel(
         if (current.activeDate != nextDate || current.zoneId != zoneId) {
             val dayLoaded = isDayFullyLoaded(nextDate, zoneId)
             _timelineState.update { st ->
+                val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
+                    activeDate = nextDate,
+                    zoneId = zoneId,
+                    records = st.records,
+                    spaceModes = st.spaceModes,
+                    spaceColorsById = st.spaceColorsById,
+                    activeIsLoading = st.isLoading || !dayLoaded,
+                    hasError = st.errorMessage != null
+                )
                 st.copy(
                     zoneId = zoneId,
                     activeDate = nextDate,
-                    dailySummary = computeDailySummaryMemoized(
-                        date = nextDate,
-                        zoneId = zoneId,
-                        records = st.records,
-                        spaceModes = st.spaceModes,
-                        spaceColorsById = st.spaceColorsById,
-                        isLoading = st.isLoading || !dayLoaded,
-                        hasError = st.errorMessage != null
-                    )
+                    dailySummary = curSum,
+                    prevDaySummary = prevSum,
+                    nextDaySummary = nextSum
                 )
             }
         }
@@ -979,8 +1079,9 @@ class DuospectViewModel(
 
     fun openNewEntrySheet() {
         val nowMs = clockNowMillis()
+        val zoneId = zoneProvider()
         openNewEntryInternal(
-            startInstant = Instant.ofEpochSecond(nowMs / 1000L),
+            startInstant = roundDownToLocalMinute(Instant.ofEpochMilli(nowMs), zoneId),
             initialMode = EntryMode.RETROSPECT
         )
     }
@@ -988,19 +1089,24 @@ class DuospectViewModel(
     fun openNewEntryAtTime(tappedEpochMs: Long) {
         if (_timelineState.value.spaces.isEmpty()) return
         val nowMs = clockNowMillis()
+        val zoneId = zoneProvider()
         val nearNow = kotlin.math.abs(tappedEpochMs - nowMs) <= 1000L
         val effectiveMs = if (nearNow) nowMs else tappedEpochMs
-        val startSec = Math.floorDiv(effectiveMs, 1000L)
-        val nowSec = Math.floorDiv(nowMs, 1000L)
-        val initialMode = if (!nearNow && startSec > nowSec) {
+        val initialMode = if (!nearNow && effectiveMs > nowMs) {
             EntryMode.PROSPECT
         } else {
             EntryMode.RETROSPECT
         }
         openNewEntryInternal(
-            startInstant = Instant.ofEpochSecond(startSec),
+            startInstant = roundDownToLocalMinute(Instant.ofEpochMilli(effectiveMs), zoneId),
             initialMode = initialMode
         )
+    }
+
+    private fun roundDownToLocalMinute(instant: Instant, zoneId: ZoneId): Instant {
+        return ZonedDateTime.ofInstant(instant, zoneId)
+            .truncatedTo(ChronoUnit.MINUTES)
+            .toInstant()
     }
 
     private fun openNewEntryInternal(
@@ -1120,7 +1226,271 @@ class DuospectViewModel(
         if (current is EntrySheetState.Form && current.form.isSubmitting) return
         if (current is EntrySheetState.Detail && current.isDeleting) return
         actionsLoadJob?.cancel()
+        val returnToSearch = (current as? EntrySheetState.Detail)?.returnToSearchOnDismiss == true
         _sheetState.value = EntrySheetState.Closed
+        if (returnToSearch) {
+            reopenSearchPreservingState()
+        }
+    }
+
+    // ---- Entry Search & Show On Timeline ----
+
+    fun openEntrySearch() {
+        val zoneId = zoneProvider()
+        val anchorDate = _timelineState.value.activeDate
+        val (defStart, defEnd) = EntrySearchEngine.defaultCenteredRange(anchorDate)
+        val newToken = ++searchSessionSeq
+        _searchState.update {
+            EntrySearchUiState(
+                isOpen = true,
+                query = "",
+                anchorDate = anchorDate,
+                startDate = defStart,
+                endDate = defEnd,
+                rangeError = null,
+                isLoading = true,
+                completedSpaces = 0,
+                totalSpaces = _timelineState.value.spaces.size,
+                recordsInRange = emptyList(),
+                results = emptyList(),
+                failedSpaces = emptyList(),
+                hasCompletedFetchForCurrentRange = false,
+                savedScrollIndex = 0,
+                savedScrollOffset = 0,
+                sessionToken = newToken
+            )
+        }
+        startSearchRangeLoad(defStart, defEnd, zoneId, forceReload = false)
+    }
+
+    fun closeEntrySearch() {
+        searchLoadJob?.cancel()
+        _searchState.update { it.copy(isOpen = false, isLoading = false) }
+    }
+
+    fun onSearchQueryChanged(query: String) {
+        val zoneId = zoneProvider()
+        _searchState.update { st ->
+            val (startMs, endMs) = EntrySearchEngine.rangeBoundsMs(st.startDate, st.endDate, zoneId)
+            val filtered = EntrySearchEngine.search(
+                records = st.recordsInRange,
+                rawQuery = query,
+                rangeStartMs = startMs,
+                rangeEndMs = endMs
+            )
+            st.copy(
+                query = query,
+                results = filtered,
+                savedScrollIndex = 0,
+                savedScrollOffset = 0
+            )
+        }
+    }
+
+    fun onSearchRangeChanged(startDate: LocalDate, endDate: LocalDate) {
+        if (endDate.isBefore(startDate)) {
+            _searchState.update { it.copy(rangeError = "End date must be on or after start date.") }
+            return
+        }
+        val zoneId = zoneProvider()
+        _searchState.update { st ->
+            val (startMs, endMs) = EntrySearchEngine.rangeBoundsMs(startDate, endDate, zoneId)
+            val filtered = EntrySearchEngine.search(
+                records = st.recordsInRange,
+                rawQuery = st.query,
+                rangeStartMs = startMs,
+                rangeEndMs = endMs
+            )
+            st.copy(
+                startDate = startDate,
+                endDate = endDate,
+                rangeError = null,
+                savedScrollIndex = 0,
+                savedScrollOffset = 0,
+                results = filtered
+            )
+        }
+        startSearchRangeLoad(startDate, endDate, zoneId, forceReload = false)
+    }
+
+    fun retrySearchRange() {
+        val st = _searchState.value
+        val zoneId = zoneProvider()
+        startSearchRangeLoad(st.startDate, st.endDate, zoneId, forceReload = true)
+    }
+
+    private fun reopenSearchPreservingState() {
+        val st = _searchState.value
+        val zoneId = zoneProvider()
+        val spaces = _timelineState.value.spaces
+        val key = LoadedSearchRangeKey(
+            startDate = st.startDate,
+            endDate = st.endDate,
+            zoneId = zoneId,
+            spaceIds = spaces.mapTo(HashSet()) { it.id }
+        )
+        _searchState.update { it.copy(isOpen = true) }
+        if (completedSearchRangeKey != key && !st.hasCompletedFetchForCurrentRange) {
+            startSearchRangeLoad(st.startDate, st.endDate, zoneId, forceReload = false)
+        }
+    }
+
+    private fun startSearchRangeLoad(
+        startDate: LocalDate,
+        endDate: LocalDate,
+        zoneId: ZoneId,
+        forceReload: Boolean
+    ) {
+        val spaces = _timelineState.value.spaces
+        val targetKey = LoadedSearchRangeKey(
+            startDate = startDate,
+            endDate = endDate,
+            zoneId = zoneId,
+            spaceIds = spaces.mapTo(HashSet()) { it.id }
+        )
+        if (!forceReload &&
+            completedSearchRangeKey == targetKey &&
+            _searchState.value.failedSpaces.isEmpty() &&
+            _searchState.value.hasCompletedFetchForCurrentRange
+        ) {
+            val (startMs, endMs) = EntrySearchEngine.rangeBoundsMs(startDate, endDate, zoneId)
+            _searchState.update { st ->
+                st.copy(
+                    isLoading = false,
+                    results = EntrySearchEngine.search(st.recordsInRange, st.query, startMs, endMs)
+                )
+            }
+            return
+        }
+
+        searchLoadJob?.cancel()
+        val (rangeStartMs, rangeEndMs) = EntrySearchEngine.rangeBoundsMs(startDate, endDate, zoneId)
+        _searchState.update {
+            it.copy(
+                isLoading = true,
+                completedSpaces = 0,
+                totalSpaces = spaces.size,
+                failedSpaces = emptyList(),
+                hasCompletedFetchForCurrentRange = false
+            )
+        }
+
+        searchLoadJob = viewModelScope.launch {
+            try {
+                repository.searchEntriesInRange(
+                    rangeStartMs = rangeStartMs,
+                    rangeEndMs = rangeEndMs,
+                    spacesOverride = spaces.takeIf { it.isNotEmpty() }
+                ).collectLatest { progress ->
+                    val current = _searchState.value
+                    if (current.startDate != startDate || current.endDate != endDate) return@collectLatest
+                    val matches = EntrySearchEngine.search(
+                        records = progress.records,
+                        rawQuery = current.query,
+                        rangeStartMs = rangeStartMs,
+                        rangeEndMs = rangeEndMs
+                    )
+                    val completed = !progress.isLoading
+                    if (completed && progress.failedSpaces.isEmpty()) {
+                        completedSearchRangeKey = targetKey
+                    }
+                    _searchState.update {
+                        it.copy(
+                            isLoading = progress.isLoading,
+                            completedSpaces = progress.completedSpaces,
+                            totalSpaces = progress.totalSpaces,
+                            recordsInRange = progress.records,
+                            results = matches,
+                            failedSpaces = progress.failedSpaces,
+                            hasCompletedFetchForCurrentRange = completed
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AuthExpiredException) {
+                handleSessionExpired(e.message)
+            }
+        }
+    }
+
+    fun openEntryDetailFromSearch(
+        spaceEntry: SpaceEntry,
+        scrollIndex: Int,
+        scrollOffset: Int
+    ) {
+        _searchState.update {
+            it.copy(
+                isOpen = false,
+                savedScrollIndex = scrollIndex.coerceAtLeast(0),
+                savedScrollOffset = scrollOffset.coerceAtLeast(0)
+            )
+        }
+        _sheetState.value = EntrySheetState.Detail(
+            spaceEntry = spaceEntry,
+            returnToSearchOnDismiss = true
+        )
+    }
+
+    fun showEntryOnTimeline(
+        spaceEntry: SpaceEntry,
+        enableOffSpaceIfNeeded: Boolean = false
+    ) {
+        val entry = spaceEntry.entry
+        val currentMode = _timelineState.value.spaceModes[entry.space_id] ?: SpaceDisplayMode.ON
+        if (currentMode == SpaceDisplayMode.OFF && !enableOffSpaceIfNeeded) {
+            return
+        }
+        if (currentMode == SpaceDisplayMode.OFF && enableOffSpaceIfNeeded) {
+            setSpaceDisplayMode(entry.space_id, SpaceDisplayMode.ON)
+        }
+
+        val effectiveMode = _timelineState.value.spaceModes[entry.space_id] ?: SpaceDisplayMode.ON
+        val startInstant = TimelineEngine.parseInstantOrNull(entry.start_time) ?: Instant.now()
+        val entryStartMs = startInstant.toEpochMilli()
+
+        val displayItems = _timelineState.value.displayItems
+        var focusMs = entryStartMs
+        var immediateHighlightId: String? = null
+        if (effectiveMode == SpaceDisplayMode.BLOCK) {
+            val blockItem = displayItems.filterIsInstance<TimelineDisplayItem.Block>()
+                .firstOrNull { item ->
+                    item.block.spaceId == entry.space_id &&
+                        item.block.records.any { it.spaceEntry.entry.id == entry.id }
+                }
+            if (blockItem != null) {
+                focusMs = blockItem.block.startMs
+                immediateHighlightId = blockItem.id
+                pendingHighlightEntryId = null
+            } else {
+                pendingHighlightEntryId = entry.id
+            }
+        } else {
+            val entryItem = displayItems.filterIsInstance<TimelineDisplayItem.Entry>()
+                .firstOrNull { it.record.spaceEntry.entry.id == entry.id }
+            if (entryItem != null) {
+                immediateHighlightId = entryItem.id
+                pendingHighlightEntryId = null
+            } else {
+                pendingHighlightEntryId = entry.id
+            }
+        }
+
+        searchLoadJob?.cancel()
+        _searchState.update { it.copy(isOpen = false) }
+        _sheetState.value = EntrySheetState.Closed
+        _timelineState.update { it.copy(highlightedItemId = immediateHighlightId) }
+
+        val vp = _viewportState.value
+        val targetTopMs = focusMs - (vp.visibleDurationMs() * 0.35).roundToLong()
+        jumpToTimeMs(targetTopMs)
+    }
+
+    fun clearTimelineHighlight() {
+        pendingHighlightEntryId = null
+        if (_timelineState.value.highlightedItemId != null) {
+            _timelineState.update { it.copy(highlightedItemId = null) }
+        }
     }
 
     fun onFormStepSelected(step: EntryFormStep) {
@@ -1152,8 +1522,7 @@ class DuospectViewModel(
         updateForm { form ->
             val errs = form.fieldErrors.toMutableMap().apply { remove("time") }
             val updatedMode = if (form.editingEntry == null && !form.modeManuallySelected) {
-                val nowSec = Math.floorDiv(clockNowMillis(), 1000L)
-                if (newStart.epochSecond > nowSec) EntryMode.PROSPECT else EntryMode.RETROSPECT
+                if (newStart.toEpochMilli() > clockNowMillis()) EntryMode.PROSPECT else EntryMode.RETROSPECT
             } else {
                 form.mode
             }
@@ -1429,6 +1798,7 @@ class DuospectViewModel(
                                         ?: input.endTime.toEpochMilli()
                                 )
                                 repository.invalidateChunksInRange(minInv, maxInv)
+                                completedSearchRangeKey = null
                                 _sheetState.value = EntrySheetState.Closed
                                 refreshTimeline(refreshSpaces = false)
                             }
@@ -1479,7 +1849,20 @@ class DuospectViewModel(
                         val endMs = TimelineEngine.parseInstantOrNull(entry.end_time)?.toEpochMilli()
                             ?: startMs
                         repository.invalidateChunksInRange(startMs, endMs)
+                        completedSearchRangeKey = null
+                        val zoneId = zoneProvider()
+                        _searchState.update { st ->
+                            val remaining = st.recordsInRange.filterNot { it.spaceEntry.entry.id == entryId }
+                            val (sMs, eMs) = EntrySearchEngine.rangeBoundsMs(st.startDate, st.endDate, zoneId)
+                            st.copy(
+                                recordsInRange = remaining,
+                                results = EntrySearchEngine.search(remaining, st.query, sMs, eMs)
+                            )
+                        }
                         _sheetState.value = EntrySheetState.Closed
+                        if (current.returnToSearchOnDismiss) {
+                            reopenSearchPreservingState()
+                        }
                         refreshTimeline(refreshSpaces = false)
                     }
 
@@ -1953,18 +2336,21 @@ class DuospectViewModel(
                         val spaceColors = SpaceColorHelper.buildColorMap(spaces)
                         _timelineState.update { st ->
                             val dayLoaded = isDayFullyLoaded(st.activeDate, st.zoneId)
+                            val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
+                                activeDate = st.activeDate,
+                                zoneId = st.zoneId,
+                                records = st.records,
+                                spaceModes = st.spaceModes,
+                                spaceColorsById = spaceColors,
+                                activeIsLoading = st.isLoading || !dayLoaded,
+                                hasError = st.errorMessage != null
+                            )
                             st.copy(
                                 spaces = spaces,
                                 spaceColorsById = spaceColors,
-                                dailySummary = computeDailySummaryMemoized(
-                                    date = st.activeDate,
-                                    zoneId = st.zoneId,
-                                    records = st.records,
-                                    spaceModes = st.spaceModes,
-                                    spaceColorsById = spaceColors,
-                                    isLoading = st.isLoading || !dayLoaded,
-                                    hasError = st.errorMessage != null
-                                ),
+                                dailySummary = curSum,
+                                prevDaySummary = prevSum,
+                                nextDaySummary = nextSum,
                                 hasNoSpaces = spaces.isEmpty()
                             )
                         }
@@ -2041,18 +2427,21 @@ class DuospectViewModel(
                             val updatedSpaces = st.spaces.map { if (it.id == updatedSpace.id) updatedSpace else it }
                             val updatedSpaceColors = SpaceColorHelper.buildColorMap(updatedSpaces)
                             val dayLoaded = isDayFullyLoaded(st.activeDate, st.zoneId)
+                            val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
+                                activeDate = st.activeDate,
+                                zoneId = st.zoneId,
+                                records = st.records,
+                                spaceModes = st.spaceModes,
+                                spaceColorsById = updatedSpaceColors,
+                                activeIsLoading = st.isLoading || !dayLoaded,
+                                hasError = st.errorMessage != null
+                            )
                             st.copy(
                                 spaces = updatedSpaces,
                                 spaceColorsById = updatedSpaceColors,
-                                dailySummary = computeDailySummaryMemoized(
-                                    date = st.activeDate,
-                                    zoneId = st.zoneId,
-                                    records = st.records,
-                                    spaceModes = st.spaceModes,
-                                    spaceColorsById = updatedSpaceColors,
-                                    isLoading = st.isLoading || !dayLoaded,
-                                    hasError = st.errorMessage != null
-                                )
+                                dailySummary = curSum,
+                                prevDaySummary = prevSum,
+                                nextDaySummary = nextSum
                             )
                         }
                     }
@@ -2331,18 +2720,21 @@ class DuospectViewModel(
                                 val updatedSpaces = st.spaces.map { if (it.id == updated.id) updated else it }
                                 val updatedColors = SpaceColorHelper.buildColorMap(updatedSpaces)
                                 val dayLoaded = isDayFullyLoaded(st.activeDate, st.zoneId)
+                                val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
+                                    activeDate = st.activeDate,
+                                    zoneId = st.zoneId,
+                                    records = st.records,
+                                    spaceModes = st.spaceModes,
+                                    spaceColorsById = updatedColors,
+                                    activeIsLoading = st.isLoading || !dayLoaded,
+                                    hasError = st.errorMessage != null
+                                )
                                 st.copy(
                                     spaces = updatedSpaces,
                                     spaceColorsById = updatedColors,
-                                    dailySummary = computeDailySummaryMemoized(
-                                        date = st.activeDate,
-                                        zoneId = st.zoneId,
-                                        records = st.records,
-                                        spaceModes = st.spaceModes,
-                                        spaceColorsById = updatedColors,
-                                        isLoading = st.isLoading || !dayLoaded,
-                                        hasError = st.errorMessage != null
-                                    )
+                                    dailySummary = curSum,
+                                    prevDaySummary = prevSum,
+                                    nextDaySummary = nextSum
                                 )
                             }
                         }
@@ -2440,6 +2832,7 @@ class DuospectViewModel(
         batchActionsJob?.cancel()
         managerActionsLoadJob?.cancel()
         spaceDetailLoadJob?.cancel()
+        searchLoadJob?.cancel()
         oauthManager.signOut()
         viewModelScope.launch { clearTimelineMemory() }
         _authState.value = AuthUiState.SignedOut
@@ -2455,15 +2848,17 @@ class DuospectViewModel(
         lastDisplayBuildRecordsRef = null
         lastDisplayBuildModes = null
         lastBuiltDisplayItems = emptyList()
-        lastSummaryDate = null
         lastSummaryZoneId = null
         lastSummaryRecordsRef = null
         lastSummaryIncludedSpaces = null
         lastSummaryColors = null
-        lastComputedSummary = null
+        cachedSummariesByDate.clear()
+        completedSearchRangeKey = null
+        pendingHighlightEntryId = null
         _sheetState.value = EntrySheetState.Closed
         _actionManagerState.value = ActionManagerState.Closed
         _spaceManagerState.value = SpaceManagerState.Closed
+        _searchState.value = EntrySearchUiState()
         _timelineState.value = TimelineUiState(zoneId = zoneProvider())
     }
 

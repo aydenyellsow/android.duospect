@@ -932,7 +932,7 @@ class DuospectRevisionRobolectricTest {
     }
 
     @Test
-    fun `polish Req 1 header height tokens 72dp vs 48dp, cached gradient within day, and post-header zoom bounds`() {
+    fun `polish Req 1 header height tokens 88dp vs 56dp, cached gradient within day, and post-header zoom bounds`() {
         val entries = mutableListOf(
             EntryItem("e1", "s1", "a1", "u1", EntryMode.RETROSPECT, "Morning", 1.0, "2026-12-07T08:00:00Z", "2026-12-07T09:00:00Z", action_name = "Focus")
         )
@@ -977,13 +977,15 @@ class DuospectRevisionRobolectricTest {
         TimelineTraceCounters.enabled = false
 
         // Short screen breakpoint check via token
+        assertEquals(88.dp, DuospectHeaderTokens.DefaultHeight)
+        assertEquals(56.dp, DuospectHeaderTokens.ShortScreenHeight)
         assertEquals(DuospectHeaderTokens.ShortScreenHeight, DuospectHeaderTokens.resolveHeaderHeight(560.dp))
         assertEquals(DuospectHeaderTokens.DefaultHeight, DuospectHeaderTokens.resolveHeaderHeight(640.dp))
     }
 
     @Test
     @Config(sdk = [35], qualifiers = "w360dp-h560dp-420dpi")
-    fun `polish Req 1 short screen below 640dp reduces header height to 48dp`() {
+    fun `polish Req 1 short screen below 640dp reduces header height to 56dp`() {
         val api = RevFakeApi(
             spaces = mutableListOf(Space("s1", "Life")),
             actionsBySpace = mutableMapOf("s1" to mutableListOf(ActionItem("a1", "s1", "Focus"))),

@@ -36,4 +36,9 @@
     <string name="discard_draft_body">Your unsaved entry changes will be lost.</string>
     <string name="discard">Discard</string>
     <string name="keep_editing">Keep editing</string>
+    <string name="search_entries">Search entries</string>
+    <string name="search_entries_placeholder">Label, action, space, or notes</string>
+    <string name="show_on_timeline">Show on timeline</string>
+    <string name="clear_search">Clear search</string>
+    <string name="close_search">Close search</string>
 </resources>

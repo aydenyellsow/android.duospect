@@ -11,6 +11,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -24,7 +25,9 @@ import com.example.ui.DuospectViewModel
 import com.example.ui.EntrySheetState
 import com.example.ui.components.ActionManagerOverlay
 import com.example.ui.components.EntryBottomSheets
+import com.example.ui.components.SearchEntriesSheet
 import com.example.ui.components.SpaceManagerOverlay
+import com.example.ui.components.TimelineHeaderScrollState
 import com.example.ui.screens.SignInScreen
 import com.example.ui.screens.TimelineScreen
 import com.example.ui.theme.DuospectTheme
@@ -54,6 +57,7 @@ class MainActivity : ComponentActivity() {
                 val sheetState by viewModel.sheetState.collectAsStateWithLifecycle()
                 val actionManagerState by viewModel.actionManagerState.collectAsStateWithLifecycle()
                 val spaceManagerState by viewModel.spaceManagerState.collectAsStateWithLifecycle()
+                val searchState by viewModel.searchState.collectAsStateWithLifecycle()
 
                 when (val auth = authState) {
                     is AuthUiState.SignedOut, is AuthUiState.SigningIn -> {
@@ -71,6 +75,12 @@ class MainActivity : ComponentActivity() {
                         val viewportState by viewModel.viewportState.collectAsStateWithLifecycle()
                         val currentUserId = auth.profile?.id ?: auth.userId
                         val formSpaceId = (sheetState as? EntrySheetState.Form)?.form?.selectedSpaceId
+                        val headerScrollState = remember {
+                            TimelineHeaderScrollState(
+                                initialTopTimeMs = viewportState.topTimeMs,
+                                initialSpanMs = viewportState.visibleDurationMs()
+                            )
+                        }
 
                         TimelineScreen(
                             state = timelineState,
@@ -93,18 +103,22 @@ class MainActivity : ComponentActivity() {
                             onSignOut = viewModel::signOut,
                             onDismissNotice = viewModel::dismissNotice,
                             onOpenActionManager = { viewModel.openActionManager() },
-                            onOpenSpaceManager = { viewModel.openSpaceManager() }
+                            onOpenSpaceManager = { viewModel.openSpaceManager() },
+                            onSearchClick = viewModel::openEntrySearch,
+                            headerScrollState = headerScrollState
                         )
 
                         EntryBottomSheets(
                             sheetState = sheetState,
                             spaces = timelineState.spaces,
+                            spaceModes = timelineState.spaceModes,
                             actionColorsById = timelineState.actionColorsById,
                             recentUsageByActionId = viewModel.recentUsageByActionForSpace(formSpaceId),
                             currentUserId = currentUserId,
                             zoneId = timelineState.zoneId,
                             onDismiss = viewModel::closeSheet,
                             onCandidateSelected = viewModel::openEntryDetail,
+                            onShowOnTimeline = viewModel::showEntryOnTimeline,
                             onEditRequested = viewModel::openEditFromDetail,
                             onDeleteConfirmed = viewModel::deleteEntry,
                             onSpaceSelected = viewModel::onFormSpaceSelected,
@@ -124,6 +138,19 @@ class MainActivity : ComponentActivity() {
                             onFormValueChanged = viewModel::onFormValueChanged,
                             onUpdateForm = viewModel::updateForm,
                             onSubmitForm = viewModel::submitForm
+                        )
+
+                        SearchEntriesSheet(
+                            state = searchState,
+                            spaces = timelineState.spaces,
+                            spaceModes = timelineState.spaceModes,
+                            actionColorsById = timelineState.actionColorsById,
+                            zoneId = timelineState.zoneId,
+                            onQueryChanged = viewModel::onSearchQueryChanged,
+                            onRangeChanged = viewModel::onSearchRangeChanged,
+                            onRetry = viewModel::retrySearchRange,
+                            onSelectResult = viewModel::openEntryDetailFromSearch,
+                            onDismiss = viewModel::closeEntrySearch
                         )
 
                         SpaceManagerOverlay(

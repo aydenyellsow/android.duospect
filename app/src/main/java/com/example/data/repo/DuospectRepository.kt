@@ -13,6 +13,7 @@ import com.example.data.model.SpaceMember
 import com.example.domain.EntryValidator
 import com.example.domain.SpaceColorHelper
 import com.example.domain.SpaceColorSlot
+import com.example.domain.SearchRangeProgress
 import com.example.domain.TimelineEngine
 import com.example.domain.TimelineRecord
 import com.example.domain.ValidatedEntryInput
@@ -24,6 +25,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -531,11 +534,13 @@ class DuospectRepository(
     private suspend fun fetchAllEntriesForSpace(
         spaceId: String,
         startIso: String,
-        endIso: String
+        endIso: String,
+        maxPages: Int = MAX_PAGES_PER_SPACE
     ): List<EntryItem> {
         val collected = mutableListOf<EntryItem>()
+        val seenIds = HashSet<String>()
         var offset = 0
-        for (pageIndex in 0 until MAX_PAGES_PER_SPACE) {
+        for (pageIndex in 0 until maxPages) {
             val page = api.listEntriesPage(
                 spaceId = spaceId,
                 startIso = startIso,
@@ -543,13 +548,220 @@ class DuospectRepository(
                 limit = PAGE_LIMIT,
                 offset = offset
             )
-            collected.addAll(page)
-            if (page.size < PAGE_LIMIT) {
+            var newlyAdded = 0
+            for (item in page) {
+                if (seenIds.add(item.id)) {
+                    collected.add(item)
+                    newlyAdded++
+                }
+            }
+            if (page.size < PAGE_LIMIT || newlyAdded == 0) {
                 break
             }
             offset += PAGE_LIMIT
         }
         return collected
+    }
+
+    /**
+     * Searches entries in [rangeStartMs, rangeEndMs] across all accessible [spacesOverride] (or resolved
+     * spaces), reusing already cached non-failed chunks and fetching only missing chunk intervals.
+     * Respects the backend's 90-day query limit by splitting missing intervals into <= 89-day slices,
+     * paginates per Space/slice, deduplicates by entry ID, and emits partial results progressively.
+     */
+    fun searchEntriesInRange(
+        rangeStartMs: Long,
+        rangeEndMs: Long,
+        spacesOverride: List<Space>? = null
+    ): Flow<SearchRangeProgress> = channelFlow {
+        val safeStart = min(rangeStartMs, rangeEndMs)
+        val safeEnd = max(rangeStartMs, rangeEndMs)
+
+        val spaces = try {
+            spacesOverride?.takeIf { it.isNotEmpty() } ?: resolveSpaces(refreshSpaces = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: AuthExpiredException) {
+            throw e
+        } catch (e: Exception) {
+            send(
+                SearchRangeProgress(
+                    records = emptyList(),
+                    failedSpaces = listOf(
+                        SpaceLoadFailure(
+                            spaceId = "__spaces__",
+                            spaceName = "Spaces",
+                            reason = e.message ?: "Unable to load spaces."
+                        )
+                    ),
+                    isLoading = false,
+                    completedSpaces = 0,
+                    totalSpaces = 0
+                )
+            )
+            return@channelFlow
+        }
+
+        if (spaces.isEmpty()) {
+            send(SearchRangeProgress(isLoading = false, completedSpaces = 0, totalSpaces = 0))
+            return@channelFlow
+        }
+
+        val targetSpaceIds = spaces.mapTo(HashSet(spaces.size)) { it.id }
+        val dedupedById = LinkedHashMap<String, TimelineRecord>()
+        val missingSlicesBySpace = LinkedHashMap<Space, List<Pair<Long, Long>>>()
+
+        cacheMutex.withLock {
+            for (rec in entriesById.values) {
+                if (rec.spaceEntry.entry.space_id !in targetSpaceIds) continue
+                val overlaps = if (rec.isZeroDuration) {
+                    rec.startMs in safeStart..safeEnd
+                } else {
+                    rec.endMs >= safeStart && rec.startMs <= safeEnd
+                }
+                if (overlaps) {
+                    dedupedById[rec.spaceEntry.entry.id] = rec
+                }
+            }
+
+            val firstChunk = chunkIndexFor(safeStart)
+            val lastChunk = chunkIndexFor(safeEnd)
+            for (space in spaces) {
+                val slices = mutableListOf<Pair<Long, Long>>()
+                var runStartChunk: Long? = null
+                var runEndChunk: Long = 0L
+
+                fun flushChunkRun(rStart: Long, rEnd: Long) {
+                    val subStart = max(safeStart, chunkStartMs(rStart))
+                    val subEnd = min(safeEnd, chunkEndMs(rEnd) - 1L).coerceAtLeast(subStart)
+                    var cursor = subStart
+                    while (cursor <= subEnd) {
+                        val windowEnd = min(subEnd, cursor + MAX_SEARCH_API_SLICE_MS)
+                        slices.add(cursor to windowEnd)
+                        if (windowEnd >= subEnd) break
+                        cursor = windowEnd + 1L
+                    }
+                }
+
+                for (c in firstChunk..lastChunk) {
+                    val chunk = loadedChunks[c]
+                    val spaceCoveredByChunk = chunk != null &&
+                        !chunk.allSpacesFailed &&
+                        chunk.failures.none { it.spaceId == space.id }
+                    if (!spaceCoveredByChunk) {
+                        if (runStartChunk == null) {
+                            runStartChunk = c
+                            runEndChunk = c
+                        } else {
+                            runEndChunk = c
+                        }
+                    } else if (runStartChunk != null) {
+                        flushChunkRun(runStartChunk, runEndChunk)
+                        runStartChunk = null
+                    }
+                }
+                if (runStartChunk != null) {
+                    flushChunkRun(runStartChunk, runEndChunk)
+                }
+
+                if (slices.isNotEmpty()) {
+                    missingSlicesBySpace[space] = slices
+                }
+            }
+        }
+
+        val stateMutex = Mutex()
+        val failedSpaces = mutableListOf<SpaceLoadFailure>()
+        val totalSpacesToFetch = missingSlicesBySpace.size
+        var completedSpaces = 0
+
+        fun snapshotRecordsLocked(): List<TimelineRecord> {
+            return dedupedById.values.sortedWith(TimelineEngine.RECORD_COMPARATOR)
+        }
+
+        if (totalSpacesToFetch == 0) {
+            send(
+                SearchRangeProgress(
+                    records = snapshotRecordsLocked(),
+                    failedSpaces = emptyList(),
+                    isLoading = false,
+                    completedSpaces = 0,
+                    totalSpaces = 0
+                )
+            )
+            return@channelFlow
+        }
+
+        send(
+            SearchRangeProgress(
+                records = snapshotRecordsLocked(),
+                failedSpaces = emptyList(),
+                isLoading = true,
+                completedSpaces = 0,
+                totalSpaces = totalSpacesToFetch
+            )
+        )
+
+        val semaphore = Semaphore(MAX_CONCURRENT_SPACE_READS)
+        coroutineScope {
+            missingSlicesBySpace.entries.map { (space, slices) ->
+                async {
+                    semaphore.withPermit {
+                        val fetchedEntries = mutableListOf<SpaceEntry>()
+                        var failure: SpaceLoadFailure? = null
+                        try {
+                            for ((sliceStartMs, sliceEndMs) in slices) {
+                                val startIso = Instant.ofEpochMilli(sliceStartMs).toString()
+                                val endIso = Instant.ofEpochMilli(sliceEndMs).toString()
+                                val items = fetchAllEntriesForSpace(
+                                    spaceId = space.id,
+                                    startIso = startIso,
+                                    endIso = endIso,
+                                    maxPages = MAX_SEARCH_PAGES_PER_SLICE
+                                )
+                                for (item in items) {
+                                    fetchedEntries.add(SpaceEntry(entry = item, spaceName = space.name))
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: AuthExpiredException) {
+                            throw e
+                        } catch (e: Exception) {
+                            failure = SpaceLoadFailure(
+                                spaceId = space.id,
+                                spaceName = space.name,
+                                reason = e.message ?: "Request failed"
+                            )
+                        }
+
+                        val converted = if (fetchedEntries.isNotEmpty()) {
+                            TimelineEngine.toTimelineRecords(fetchedEntries)
+                        } else {
+                            emptyList()
+                        }
+
+                        val progress = stateMutex.withLock {
+                            for (rec in converted) {
+                                dedupedById[rec.spaceEntry.entry.id] = rec
+                            }
+                            if (failure != null) {
+                                failedSpaces.add(failure)
+                            }
+                            completedSpaces += 1
+                            SearchRangeProgress(
+                                records = snapshotRecordsLocked(),
+                                failedSpaces = failedSpaces.toList(),
+                                isLoading = completedSpaces < totalSpacesToFetch,
+                                completedSpaces = completedSpaces,
+                                totalSpaces = totalSpacesToFetch
+                            )
+                        }
+                        send(progress)
+                    }
+                }
+            }.awaitAll()
+        }
     }
 
     suspend fun loadActions(spaceId: String): Result<List<ActionItem>> {
@@ -877,6 +1089,8 @@ class DuospectRepository(
         const val DEFAULT_MAX_RETAINED_CHUNKS = 15
         const val PAGE_LIMIT = 100
         const val MAX_PAGES_PER_SPACE = 20
+        const val MAX_SEARCH_PAGES_PER_SLICE = 100
+        const val MAX_SEARCH_API_SLICE_MS = 89L * 24L * 60L * 60L * 1000L
         const val MAX_CONCURRENT_SPACE_READS = 4
 
         fun chunkIndexFor(epochMs: Long): Long = Math.floorDiv(epochMs, CHUNK_DURATION_MS)

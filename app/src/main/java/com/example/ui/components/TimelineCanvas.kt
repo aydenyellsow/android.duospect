@@ -95,6 +95,7 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -266,6 +267,8 @@ fun TimelineCanvas(
     onAccessibleScrollFraction: (Double) -> Unit,
     onJumpToNow: () -> Unit,
     backdropState: TimelineBackdropState? = null,
+    headerScrollState: TimelineHeaderScrollState? = null,
+    highlightedItemId: String? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -315,6 +318,13 @@ fun TimelineCanvas(
             exactTopTimeMs = viewportState.topTimeMs.toDouble()
             localDpPerSecond = viewportState.dpPerSecond
             appliedCommandVersion = viewportState.viewportCommandVersion
+            if (headerScrollState != null) {
+                val pxPerMs = (viewportState.dpPerSecond * density.density) / 1000.0
+                if (pxPerMs > 0.0 && canvasHeightPx > 0f) {
+                    headerScrollState.spanMs = (canvasHeightPx / pxPerMs).roundToLong().coerceAtLeast(60_000L)
+                }
+                headerScrollState.markExternalJump(viewportState.topTimeMs)
+            }
         }
     }
 
@@ -341,6 +351,12 @@ fun TimelineCanvas(
         isGestureActive = false
         hasDraggedOrFlung = false
         isProgrammaticJump = true
+        val startDate = Instant.ofEpochMilli(localTopTimeMs).atZone(latestZoneId).toLocalDate()
+        val targetDate = Instant.ofEpochMilli(target.targetTopMs).atZone(latestZoneId).toLocalDate()
+        val crossesMultiDays = abs(ChronoUnit.DAYS.between(startDate, targetDate)) > 1L
+        if (crossesMultiDays) {
+            headerScrollState?.isProgrammaticJump = true
+        }
         var completed = false
         try {
             val curPxPerMs = (localDpPerSecond * density.density) / 1000.0
@@ -354,6 +370,9 @@ fun TimelineCanvas(
                 if (deltaPx > maxAnimPx) {
                     val approachMs = ((maxAnimPx * 0.85) / curPxPerMs).roundToLong()
                     localTopTimeMs = if (deltaMs > 0L) targetTop - approachMs else targetTop + approachMs
+                    if (!crossesMultiDays) {
+                        headerScrollState?.topTimeMs = localTopTimeMs
+                    }
                 }
                 val animStartMs = localTopTimeMs
                 val animDeltaMs = targetTop - animStartMs
@@ -367,6 +386,9 @@ fun TimelineCanvas(
                             throw CancellationException("Smooth jump interrupted by user touch")
                         }
                         localTopTimeMs = animStartMs + (animDeltaMs.toDouble() * value).roundToLong()
+                        if (!crossesMultiDays) {
+                            headerScrollState?.topTimeMs = localTopTimeMs
+                        }
                     }
                 }
                 if (isProgrammaticJump && !isGestureActive) {
@@ -381,6 +403,10 @@ fun TimelineCanvas(
             }
         } finally {
             isProgrammaticJump = false
+            if (headerScrollState != null) {
+                headerScrollState.isProgrammaticJump = false
+                headerScrollState.topTimeMs = localTopTimeMs
+            }
             if (completed) {
                 onViewportGestureUpdate(target.targetTopMs, localDpPerSecond, false)
             }
@@ -529,6 +555,7 @@ fun TimelineCanvas(
     val retrospectStroke = remember { Stroke(width = with(density) { 1.dp.toPx() }) }
     val blockStroke = remember { Stroke(width = with(density) { 1.5.dp.toPx() }) }
     val zeroProspectStroke = remember { Stroke(width = with(density) { 1.4.dp.toPx() }) }
+    val highlightStroke = remember { Stroke(width = with(density) { 2.5.dp.toPx() }) }
 
     Box(
         modifier = modifier
@@ -557,6 +584,13 @@ fun TimelineCanvas(
             .onSizeChanged { size ->
                 canvasWidthPx = size.width.toFloat()
                 canvasHeightPx = size.height.toFloat()
+                if (headerScrollState != null && size.height > 0) {
+                    val curPxPerMs = (localDpPerSecond * density.density) / 1000.0
+                    if (curPxPerMs > 0.0) {
+                        headerScrollState.spanMs = (size.height / curPxPerMs).roundToLong().coerceAtLeast(60_000L)
+                    }
+                    headerScrollState.topTimeMs = localTopTimeMs
+                }
                 onViewportMeasured(size.height / density.density)
             }
             .testTag("timeline_canvas")
@@ -597,6 +631,11 @@ fun TimelineCanvas(
                     isGestureActive = true
                     isPinching = false
                     hasDraggedOrFlung = wasFlinging
+                    headerScrollState?.apply {
+                        isFlinging = false
+                        flingCrossedMultiDays = false
+                        isProgrammaticJump = false
+                    }
 
                     val velocityTracker = VelocityTracker()
                     velocityTracker.addPosition(down.uptimeMillis, down.position)
@@ -727,6 +766,12 @@ fun TimelineCanvas(
                             exactTopTimeMs = nextExactTop
                             localTopTimeMs = nextExactTop.roundToLong()
                             localDpPerSecond = nextDp
+                            if (headerScrollState != null) {
+                                headerScrollState.topTimeMs = localTopTimeMs
+                                if (newPxPerMs > 0.0 && latestCanvasHeightPx > 0f) {
+                                    headerScrollState.spanMs = (latestCanvasHeightPx / newPxPerMs).roundToLong().coerceAtLeast(60_000L)
+                                }
+                            }
                             event.changes.forEach { if (it.positionChanged()) it.consume() }
                         }
 
@@ -810,6 +855,11 @@ fun TimelineCanvas(
                             val myToken = ++flingToken
                             isFlinging = true
                             hasDraggedOrFlung = true
+                            val flingStartDate = Instant.ofEpochMilli(localTopTimeMs).atZone(latestZoneId).toLocalDate()
+                            headerScrollState?.apply {
+                                isFlinging = true
+                                flingCrossedMultiDays = false
+                            }
                             val launched = coroutineScope.launch {
                                 try {
                                     val animY = Animatable(0f)
@@ -822,6 +872,15 @@ fun TimelineCanvas(
                                         if (curPxPerMs > 0.0) {
                                             exactTopTimeMs -= (dy.toDouble() / curPxPerMs)
                                             localTopTimeMs = exactTopTimeMs.roundToLong()
+                                            if (headerScrollState != null) {
+                                                headerScrollState.topTimeMs = localTopTimeMs
+                                                val curDate = Instant.ofEpochMilli(localTopTimeMs)
+                                                    .atZone(latestZoneId)
+                                                    .toLocalDate()
+                                                if (abs(ChronoUnit.DAYS.between(flingStartDate, curDate)) > 1L) {
+                                                    headerScrollState.flingCrossedMultiDays = true
+                                                }
+                                            }
                                         }
                                     }
                                 } finally {
@@ -830,6 +889,11 @@ fun TimelineCanvas(
                                         isFlinging = false
                                         isGestureActive = false
                                         hasDraggedOrFlung = false
+                                        headerScrollState?.apply {
+                                            isFlinging = false
+                                            flingCrossedMultiDays = false
+                                            topTimeMs = localTopTimeMs
+                                        }
                                     }
                                 }
                             }
@@ -1005,6 +1069,15 @@ fun TimelineCanvas(
                                 cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
                                 style = if (isProspect) prospectStroke else retrospectStroke
                             )
+                            if (highlightedItemId == item.id) {
+                                drawRoundRect(
+                                    color = DuospectColors.BorderContrast,
+                                    topLeft = Offset(left, drawTop),
+                                    size = Size(cardWidth, drawHeight),
+                                    cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
+                                    style = highlightStroke
+                                )
+                            }
 
                             val effectivePadH = min(cardPadH, cardWidth * 0.16f)
                             val contentStartX = left + max(effectivePadH, accentOffsetPx + min(4.dp.toPx(), cardWidth * 0.1f))
@@ -1157,6 +1230,15 @@ fun TimelineCanvas(
                                 cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
                                 style = blockStroke
                             )
+                            if (highlightedItemId == item.id) {
+                                drawRoundRect(
+                                    color = DuospectColors.BorderContrast,
+                                    topLeft = Offset(left, drawTop),
+                                    size = Size(cardWidth, drawHeight),
+                                    cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
+                                    style = highlightStroke
+                                )
+                            }
 
                             val effectivePadH = min(cardPadH, cardWidth * 0.16f)
                             val contentStartX = left + max(effectivePadH, emblemEndOffset + min(5.dp.toPx(), cardWidth * 0.12f))

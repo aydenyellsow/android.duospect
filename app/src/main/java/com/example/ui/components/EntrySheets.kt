@@ -39,6 +39,7 @@ import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Timeline
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -97,6 +98,7 @@ import com.example.domain.ActionColorHelper
 import com.example.domain.ActionSuggestionEngine
 import com.example.domain.EntryValidator
 import com.example.domain.SpaceBlock
+import com.example.domain.SpaceDisplayMode
 import com.example.domain.TimelineEngine
 import com.example.domain.TimelineRecord
 import com.example.domain.ValidationResult
@@ -147,7 +149,8 @@ private enum class FormDrawerOverlayMode {
 
 private enum class DetailDrawerMode {
     DETAIL,
-    DELETE_CONFIRM
+    DELETE_CONFIRM,
+    SHOW_HIDDEN_SPACE_CONFIRM
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -155,12 +158,14 @@ private enum class DetailDrawerMode {
 fun EntryBottomSheets(
     sheetState: EntrySheetState,
     spaces: List<Space>,
+    spaceModes: Map<String, SpaceDisplayMode> = emptyMap(),
     actionColorsById: Map<String, Color> = emptyMap(),
     recentUsageByActionId: Map<String, Long> = emptyMap(),
     currentUserId: String?,
     zoneId: ZoneId,
     onDismiss: () -> Unit,
     onCandidateSelected: (SpaceEntry) -> Unit,
+    onShowOnTimeline: ((SpaceEntry, Boolean) -> Unit)? = null,
     onEditRequested: (SpaceEntry) -> Unit,
     onDeleteConfirmed: (String) -> Unit,
     onSpaceSelected: (String) -> Unit,
@@ -238,10 +243,12 @@ fun EntryBottomSheets(
 
             is EntrySheetState.Detail -> EntryDetailSheetContent(
                 detail = sheetState,
+                spaceMode = spaceModes[sheetState.spaceEntry.entry.space_id] ?: SpaceDisplayMode.ON,
                 actionColor = actionColorsById[sheetState.spaceEntry.entry.action_id],
                 currentUserId = currentUserId,
                 zoneId = zoneId,
                 onDismissSheet = onDismiss,
+                onShowOnTimeline = onShowOnTimeline,
                 onEditClick = { onEditRequested(sheetState.spaceEntry) },
                 onDeleteConfirmed = { onDeleteConfirmed(sheetState.spaceEntry.entry.id) }
             )
@@ -556,10 +563,12 @@ private val PRETTY_METADATA_JSON: Json = Json {
 @Composable
 private fun EntryDetailSheetContent(
     detail: EntrySheetState.Detail,
+    spaceMode: SpaceDisplayMode,
     actionColor: Color?,
     currentUserId: String?,
     zoneId: ZoneId,
     onDismissSheet: () -> Unit,
+    onShowOnTimeline: ((SpaceEntry, Boolean) -> Unit)?,
     onEditClick: () -> Unit,
     onDeleteConfirmed: () -> Unit
 ) {
@@ -567,6 +576,7 @@ private fun EntryDetailSheetContent(
     val entry = spaceEntry.entry
     val canDelete = currentUserId != null && entry.created_by == currentUserId
     var showDeleteConfirm by remember(entry.id) { mutableStateOf(false) }
+    var showHiddenSpaceConfirm by remember(entry.id) { mutableStateOf(false) }
     var metadataExpanded by remember(entry.id) { mutableStateOf(false) }
     var copiedMetadata by remember(entry.id) { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
@@ -574,19 +584,23 @@ private fun EntryDetailSheetContent(
     val durationMs = DuospectMotion.effectiveDurationMs(DuospectMotion.SHEET_CONTENT_DURATION_MS, reducedMotion)
 
     BackHandler(enabled = true) {
-        if (showDeleteConfirm) {
-            showDeleteConfirm = false
-        } else {
-            onDismissSheet()
+        when {
+            showDeleteConfirm -> showDeleteConfirm = false
+            showHiddenSpaceConfirm -> showHiddenSpaceConfirm = false
+            else -> onDismissSheet()
         }
     }
 
-    val detailMode = if (showDeleteConfirm) DetailDrawerMode.DELETE_CONFIRM else DetailDrawerMode.DETAIL
+    val detailMode = when {
+        showDeleteConfirm -> DetailDrawerMode.DELETE_CONFIRM
+        showHiddenSpaceConfirm -> DetailDrawerMode.SHOW_HIDDEN_SPACE_CONFIRM
+        else -> DetailDrawerMode.DETAIL
+    }
 
     AnimatedContent(
         targetState = detailMode,
         transitionSpec = {
-            val forward = targetState == DetailDrawerMode.DELETE_CONFIRM
+            val forward = targetState != DetailDrawerMode.DETAIL
             (fadeIn(tween(durationMs, easing = DuospectMotion.StandardEasing)) +
                 slideInHorizontally(tween(durationMs, easing = DuospectMotion.StandardEasing)) { w ->
                     if (forward) w / 6 else -w / 6
@@ -598,63 +612,123 @@ private fun EntryDetailSheetContent(
         },
         label = "entry_detail_drawer_content"
     ) { mode ->
-        if (mode == DetailDrawerMode.DELETE_CONFIRM) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 12.dp)
-                    .testTag("delete_entry_confirm_view"),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Text(
-                    text = "Delete entry?",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = DuospectColors.TextPrimary
-                )
-                Text(
-                    text = "Permanently remove this entry from ${spaceEntry.spaceName}.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = DuospectColors.TextSecondary
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+        when (mode) {
+            DetailDrawerMode.DELETE_CONFIRM -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 20.dp, vertical = 12.dp)
+                        .testTag("delete_entry_confirm_view"),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    OutlinedButton(
-                        onClick = { showDeleteConfirm = false },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("cancel_delete_button"),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, DuospectColors.BorderMuted),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = DuospectColors.TextPrimary)
+                    Text(
+                        text = "Delete entry?",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = DuospectColors.TextPrimary
+                    )
+                    Text(
+                        text = "Permanently remove this entry from ${spaceEntry.spaceName}.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = DuospectColors.TextSecondary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text("Cancel")
+                        OutlinedButton(
+                            onClick = { showDeleteConfirm = false },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("cancel_delete_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, DuospectColors.BorderMuted),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = DuospectColors.TextPrimary)
+                        ) {
+                            Text("Cancel")
+                        }
+                        Button(
+                            onClick = {
+                                showDeleteConfirm = false
+                                onDeleteConfirmed()
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("confirm_delete_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = DuospectColors.ErrorSurface,
+                                contentColor = DuospectColors.ErrorText
+                            ),
+                            border = BorderStroke(1.dp, DuospectColors.ErrorBorder)
+                        ) {
+                            Text("Delete")
+                        }
                     }
-                    Button(
-                        onClick = {
-                            showDeleteConfirm = false
-                            onDeleteConfirmed()
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("confirm_delete_button"),
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = DuospectColors.ErrorSurface,
-                            contentColor = DuospectColors.ErrorText
-                        ),
-                        border = BorderStroke(1.dp, DuospectColors.ErrorBorder)
-                    ) {
-                        Text("Delete")
-                    }
+                    Spacer(modifier = Modifier.height(6.dp))
                 }
-                Spacer(modifier = Modifier.height(6.dp))
             }
-        } else {
+
+            DetailDrawerMode.SHOW_HIDDEN_SPACE_CONFIRM -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 20.dp, vertical = 12.dp)
+                        .testTag("show_hidden_space_confirm_view"),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Text(
+                        text = "Space is turned off",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = DuospectColors.TextPrimary
+                    )
+                    Text(
+                        text = "${spaceEntry.spaceName} is currently hidden (Off). Turn it On to show this entry on the timeline?",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = DuospectColors.TextSecondary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { showHiddenSpaceConfirm = false },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("cancel_show_hidden_space_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, DuospectColors.BorderMuted),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = DuospectColors.TextPrimary)
+                        ) {
+                            Text("Cancel")
+                        }
+                        Button(
+                            onClick = {
+                                showHiddenSpaceConfirm = false
+                                onShowOnTimeline?.invoke(spaceEntry, true)
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("confirm_show_hidden_space_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = DuospectColors.PrimaryFill,
+                                contentColor = DuospectColors.OnPrimaryFill
+                            )
+                        ) {
+                            Text("Show Space")
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
+            }
+
+            DetailDrawerMode.DETAIL -> {
             val startInstant = remember(entry.start_time) {
                 TimelineEngine.parseInstantOrNull(entry.start_time) ?: Instant.now()
             }
@@ -680,7 +754,9 @@ private fun EntryDetailSheetContent(
             val isSameLocalDate = startZdt.toLocalDate() == endZdt.toLocalDate()
             val isInstant = startInstant == endInstant
             val durationSeconds = Duration.between(startInstant, endInstant).seconds.coerceAtLeast(0L)
-            val showSeconds = isInstant || durationSeconds < 60L || startZdt.second != 0 || endZdt.second != 0
+            val showSeconds = isInstant || durationSeconds < 60L ||
+                startZdt.second != 0 || endZdt.second != 0 ||
+                startInstant.nano != 0 || endInstant.nano != 0
             val timeFmt = if (showSeconds) CHOOSER_TIME_FORMAT else TIME_BUTTON_FORMAT
 
             val formattedValue = remember(entry.value, entry.action_unit) {
@@ -993,63 +1069,99 @@ private fun EntryDetailSheetContent(
                 }
 
                 HorizontalDivider(color = DuospectColors.Hairline)
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                         .testTag("entry_detail_footer"),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Button(
-                        onClick = onEditClick,
-                        enabled = !detail.isDeleting,
-                        modifier = Modifier
-                            .weight(1f)
-                            .defaultMinSize(minHeight = 48.dp)
-                            .testTag("edit_entry_button"),
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = DuospectColors.PrimaryFill,
-                            contentColor = DuospectColors.OnPrimaryFill
-                        )
-                    ) {
-                        Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Edit")
+                    if (onShowOnTimeline != null) {
+                        OutlinedButton(
+                            onClick = {
+                                if (spaceMode == SpaceDisplayMode.OFF) {
+                                    showHiddenSpaceConfirm = true
+                                } else {
+                                    onShowOnTimeline(spaceEntry, false)
+                                }
+                            },
+                            enabled = !detail.isDeleting,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("show_on_timeline_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, DuospectColors.BorderStrong),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = DuospectColors.TextPrimary
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Timeline,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.show_on_timeline))
+                        }
                     }
 
-                    if (canDelete) {
-                        OutlinedButton(
-                            onClick = { showDeleteConfirm = true },
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = onEditClick,
                             enabled = !detail.isDeleting,
                             modifier = Modifier
                                 .weight(1f)
                                 .defaultMinSize(minHeight = 48.dp)
-                                .testTag("delete_entry_button"),
+                                .testTag("edit_entry_button"),
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, DuospectColors.ErrorBorder),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = DuospectColors.ErrorText
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = DuospectColors.PrimaryFill,
+                                contentColor = DuospectColors.OnPrimaryFill
                             )
                         ) {
-                            if (detail.isDeleting) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = DuospectColors.ErrorText
+                            Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Edit")
+                        }
+
+                        if (canDelete) {
+                            OutlinedButton(
+                                onClick = { showDeleteConfirm = true },
+                                enabled = !detail.isDeleting,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("delete_entry_button"),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, DuospectColors.ErrorBorder),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = DuospectColors.ErrorText
                                 )
-                            } else {
-                                Icon(
-                                    Icons.Outlined.DeleteOutline,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Delete")
+                            ) {
+                                if (detail.isDeleting) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = DuospectColors.ErrorText
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.Outlined.DeleteOutline,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Delete")
+                                }
                             }
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -2161,7 +2273,13 @@ private fun StepTimeAndModeContent(
             }
         }
 
-        form.fieldErrors["time"]?.let { FieldErrorText(it) }
+        val liveTimeError = form.fieldErrors["time"]
+            ?: if (form.endInstant.isBefore(form.startInstant)) {
+                "End time must be on or after start time."
+            } else {
+                null
+            }
+        liveTimeError?.let { FieldErrorText(it) }
     }
 
     if (!isEdit) {
@@ -2489,28 +2607,41 @@ private fun InlineDateTimePickerView(
             }
             Button(
                 onClick = {
+                    val initialDate = zdt.toLocalDate()
+                    val initialHour = zdt.hour
+                    val initialMinute = zdt.minute
                     if (isDateTarget) {
                         val selectedMillis = datePickerState.selectedDateMillis
                         if (selectedMillis != null) {
                             val chosenDate = Instant.ofEpochMilli(selectedMillis)
                                 .atZone(ZoneOffset.UTC)
                                 .toLocalDate()
-                            val updated = ZonedDateTime.of(chosenDate, zdt.toLocalTime(), zoneId).toInstant()
-                            if (target == DateTimePickerTarget.START_DATE) {
-                                onApplyStart(updated)
+                            if (chosenDate == initialDate) {
+                                onDismiss()
                             } else {
-                                onApplyEnd(updated)
+                                // Date-only edit preserves exact local time including seconds & nanos.
+                                val updated = ZonedDateTime.of(chosenDate, zdt.toLocalTime(), zoneId).toInstant()
+                                if (target == DateTimePickerTarget.START_DATE) {
+                                    onApplyStart(updated)
+                                } else {
+                                    onApplyEnd(updated)
+                                }
                             }
                         } else {
                             onDismiss()
                         }
                     } else {
-                        val updatedTime = LocalTime.of(timePickerState.hour, timePickerState.minute)
-                        val updated = ZonedDateTime.of(zdt.toLocalDate(), updatedTime, zoneId).toInstant()
-                        if (target == DateTimePickerTarget.START_TIME) {
-                            onApplyStart(updated)
+                        if (timePickerState.hour == initialHour && timePickerState.minute == initialMinute) {
+                            // Unchanged HH:mm preserves exact original instant including seconds & nanos.
+                            onDismiss()
                         } else {
-                            onApplyEnd(updated)
+                            val updatedTime = LocalTime.of(timePickerState.hour, timePickerState.minute, 0, 0)
+                            val updated = ZonedDateTime.of(initialDate, updatedTime, zoneId).toInstant()
+                            if (target == DateTimePickerTarget.START_TIME) {
+                                onApplyStart(updated)
+                            } else {
+                                onApplyEnd(updated)
+                            }
                         }
                     }
                 },
@@ -2572,8 +2703,13 @@ private fun ModeTag(mode: EntryMode) {
 }
 
 private fun formatExactDuration(start: Instant, end: Instant): String {
-    val totalSec = Duration.between(start, end).seconds.coerceAtLeast(0L)
-    if (totalSec == 0L) return "0s (instant)"
+    if (start == end) return "0s (instant)"
+    val duration = Duration.between(start, end)
+    val totalSec = duration.seconds.coerceAtLeast(0L)
+    if (totalSec == 0L) {
+        val millis = duration.toMillis().coerceAtLeast(0L)
+        return if (millis > 0L) "${millis}ms" else "<1s"
+    }
     val hours = totalSec / 3600L
     val mins = (totalSec % 3600L) / 60L
     val secs = totalSec % 60L

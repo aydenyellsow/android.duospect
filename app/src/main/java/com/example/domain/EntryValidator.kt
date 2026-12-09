@@ -157,8 +157,14 @@ object EntryValidator {
             put("label", JsonNull)
         }
         put("value", input.value)
-        put("start_time", input.startTime.toString())
-        put("end_time", input.endTime.toString())
+        val existingStart = TimelineEngine.parseInstantOrNull(existing.start_time)
+        val existingEnd = TimelineEngine.parseInstantOrNull(existing.end_time)
+        if (existingStart == null || input.startTime != existingStart) {
+            put("start_time", input.startTime.toString())
+        }
+        if (existingEnd == null || input.endTime != existingEnd) {
+            put("end_time", input.endTime.toString())
+        }
         if (input.entryMd != null) {
             put("entry_md", input.entryMd)
         } else {

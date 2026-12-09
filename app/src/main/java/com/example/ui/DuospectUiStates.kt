@@ -9,6 +9,7 @@ import com.example.data.model.SpaceEntry
 import com.example.data.model.SpaceLoadFailure
 import com.example.data.model.SpaceMember
 import com.example.domain.DailySummaryState
+import com.example.domain.SearchMatchResult
 import com.example.domain.SpaceBlock
 import com.example.domain.SpaceColorPalette
 import com.example.domain.SpaceDisplayMode
@@ -119,7 +120,8 @@ sealed interface EntrySheetState {
     data class Detail(
         val spaceEntry: SpaceEntry,
         val isDeleting: Boolean = false,
-        val deleteError: String? = null
+        val deleteError: String? = null,
+        val returnToSearchOnDismiss: Boolean = false
     ) : EntrySheetState
 
     data class Form(val form: EntryFormState) : EntrySheetState
@@ -146,6 +148,25 @@ data class TimelineViewportState(
     fun visibleEndTimeMs(): Long = topTimeMs + visibleDurationMs()
 }
 
+data class EntrySearchUiState(
+    val isOpen: Boolean = false,
+    val query: String = "",
+    val anchorDate: LocalDate = LocalDate.now(),
+    val startDate: LocalDate = LocalDate.now().minusDays(3),
+    val endDate: LocalDate = LocalDate.now().plusDays(3),
+    val rangeError: String? = null,
+    val isLoading: Boolean = false,
+    val completedSpaces: Int = 0,
+    val totalSpaces: Int = 0,
+    val recordsInRange: List<TimelineRecord> = emptyList(),
+    val results: List<SearchMatchResult> = emptyList(),
+    val failedSpaces: List<SpaceLoadFailure> = emptyList(),
+    val hasCompletedFetchForCurrentRange: Boolean = false,
+    val savedScrollIndex: Int = 0,
+    val savedScrollOffset: Int = 0,
+    val sessionToken: Long = 0L
+)
+
 data class TimelineUiState(
     val zoneId: ZoneId = ZoneId.systemDefault(),
     val isLoading: Boolean = false,
@@ -156,6 +177,9 @@ data class TimelineUiState(
     val allSpacesHidden: Boolean = false,
     val activeDate: LocalDate = LocalDate.now(),
     val dailySummary: DailySummaryState = DailySummaryState(date = LocalDate.now(), isLoading = true),
+    val prevDaySummary: DailySummaryState? = null,
+    val nextDaySummary: DailySummaryState? = null,
+    val highlightedItemId: String? = null,
     val actionsBySpace: Map<String, List<ActionItem>> = emptyMap(),
     val actionColorsById: Map<String, Color> = emptyMap(),
     val spaceColorsById: Map<String, SpaceColorPalette> = emptyMap(),
