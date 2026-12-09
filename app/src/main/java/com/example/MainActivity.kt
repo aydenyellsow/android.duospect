@@ -85,6 +85,7 @@ class MainActivity : ComponentActivity() {
                             onScrollByViewportFraction = viewModel::scrollByViewportFraction,
                             onRefresh = { viewModel.refreshTimeline(refreshSpaces = true) },
                             onNewEntryClick = viewModel::openNewEntrySheet,
+                            onEmptyTimeClick = viewModel::openNewEntryAtTime,
                             onEntryClick = viewModel::openEntryDetail,
                             onSpaceBlockClick = viewModel::openSpaceBlockDetail,
                             onAmbiguousCandidatesClick = viewModel::openCandidatePicker,
@@ -114,6 +115,13 @@ class MainActivity : ComponentActivity() {
                             onActionSuggestionSelected = viewModel::onActionSuggestionSelected,
                             onClearSelectedAction = viewModel::onClearSelectedAction,
                             onCreateActionFromQuery = viewModel::openCreateActionFromEntryForm,
+                            onFormStepSelected = viewModel::onFormStepSelected,
+                            onNextFormStep = viewModel::onNextFormStep,
+                            onPreviousFormStep = viewModel::onPreviousFormStep,
+                            onFormModeSelected = viewModel::onFormModeSelected,
+                            onStartInstantChanged = viewModel::onFormStartInstantChanged,
+                            onEndInstantChanged = viewModel::onFormEndInstantChanged,
+                            onFormValueChanged = viewModel::onFormValueChanged,
                             onUpdateForm = viewModel::updateForm,
                             onSubmitForm = viewModel::submitForm
                         )

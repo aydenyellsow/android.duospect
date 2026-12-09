@@ -12,15 +12,21 @@ import kotlinx.serialization.json.jsonPrimitive
 interface SpacePresentationStore {
     fun loadModes(accountKey: String): Map<String, SpaceDisplayMode>
     fun saveMode(accountKey: String, spaceId: String, mode: SpaceDisplayMode)
+    fun loadLastUsedSpaceId(accountKey: String): String? = null
+    fun saveLastUsedSpaceId(accountKey: String, spaceId: String) {}
 }
 
 class InMemorySpacePresentationStore(
-    initial: Map<String, Map<String, SpaceDisplayMode>> = emptyMap()
+    initial: Map<String, Map<String, SpaceDisplayMode>> = emptyMap(),
+    initialLastUsedSpaceIds: Map<String, String> = emptyMap()
 ) : SpacePresentationStore {
     private val store = LinkedHashMap<String, MutableMap<String, SpaceDisplayMode>>().apply {
         for ((account, modes) in initial) {
             put(account, modes.toMutableMap())
         }
+    }
+    private val lastUsedSpaceIds = LinkedHashMap<String, String>().apply {
+        putAll(initialLastUsedSpaceIds)
     }
 
     @Synchronized
@@ -31,6 +37,16 @@ class InMemorySpacePresentationStore(
     @Synchronized
     override fun saveMode(accountKey: String, spaceId: String, mode: SpaceDisplayMode) {
         store.getOrPut(accountKey) { LinkedHashMap() }[spaceId] = mode
+    }
+
+    @Synchronized
+    override fun loadLastUsedSpaceId(accountKey: String): String? {
+        return lastUsedSpaceIds[accountKey]
+    }
+
+    @Synchronized
+    override fun saveLastUsedSpaceId(accountKey: String, spaceId: String) {
+        lastUsedSpaceIds[accountKey] = spaceId
     }
 }
 
@@ -66,9 +82,24 @@ class SharedPreferencesSpacePresentationStore(context: Context) : SpacePresentat
         prefs.edit().putString(keyForAccount(accountKey), encoded.toString()).apply()
     }
 
+    @Synchronized
+    override fun loadLastUsedSpaceId(accountKey: String): String? {
+        return prefs.getString(lastUsedKeyForAccount(accountKey), null)?.takeIf { it.isNotBlank() }
+    }
+
+    @Synchronized
+    override fun saveLastUsedSpaceId(accountKey: String, spaceId: String) {
+        prefs.edit().putString(lastUsedKeyForAccount(accountKey), spaceId).apply()
+    }
+
     private fun keyForAccount(accountKey: String): String {
         val safe = accountKey.ifBlank { "default" }
         return "modes_$safe"
+    }
+
+    private fun lastUsedKeyForAccount(accountKey: String): String {
+        val safe = accountKey.ifBlank { "default" }
+        return "last_used_space_$safe"
     }
 
     private companion object {

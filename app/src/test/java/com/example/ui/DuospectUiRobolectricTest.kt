@@ -871,7 +871,7 @@ class DuospectUiRobolectricTest {
         val a1 = ((vm.sheetState.value as EntrySheetState.Form).form.actionsState as ActionsLoadState.Loaded)
             .actions.first { it.id == "a1" }
         vm.onActionSuggestionSelected(a1)
-        vm.updateForm { it.copy(labelText = "Evening Tempo") }
+        vm.updateForm { it.copy(valueText = "5", labelText = "Evening Tempo") }
         vm.submitForm()
         composeRule.waitUntil(timeoutMillis = 3000) {
             (vm.sheetState.value as? EntrySheetState.Form)?.form?.submitError != null
@@ -949,6 +949,7 @@ class DuospectUiRobolectricTest {
                         onScrollByViewportFraction = vm::scrollByViewportFraction,
                         onRefresh = { vm.refreshTimeline(true) },
                         onNewEntryClick = vm::openNewEntrySheet,
+                        onEmptyTimeClick = vm::openNewEntryAtTime,
                         onEntryClick = vm::openEntryDetail,
                         onSpaceBlockClick = vm::openSpaceBlockDetail,
                         onAmbiguousCandidatesClick = vm::openCandidatePicker,
@@ -978,6 +979,13 @@ class DuospectUiRobolectricTest {
                         onActionSuggestionSelected = vm::onActionSuggestionSelected,
                         onClearSelectedAction = vm::onClearSelectedAction,
                         onCreateActionFromQuery = vm::openCreateActionFromEntryForm,
+                        onFormStepSelected = vm::onFormStepSelected,
+                        onNextFormStep = vm::onNextFormStep,
+                        onPreviousFormStep = vm::onPreviousFormStep,
+                        onFormModeSelected = vm::onFormModeSelected,
+                        onStartInstantChanged = vm::onFormStartInstantChanged,
+                        onEndInstantChanged = vm::onFormEndInstantChanged,
+                        onFormValueChanged = vm::onFormValueChanged,
                         onUpdateForm = vm::updateForm,
                         onSubmitForm = vm::submitForm
                     )
@@ -1062,11 +1070,14 @@ class DuospectUiRobolectricTest {
         composeRule.waitForIdle()
         assertEquals("s-life", (vm.sheetState.value as EntrySheetState.Form).form.selectedSpaceId)
 
-        // Enter draft label and times
+        // Enter draft label, value, notes, and times across steps, then return to Step 1
         val start = Instant.parse("2026-12-07T08:00:00Z")
         val end = Instant.parse("2026-12-07T09:00:00Z")
+        composeRule.onNodeWithTag("entry_step_value_label").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("entry_label_input").performTextInput("River loop")
-        vm.updateForm { it.copy(startInstant = start, endInstant = end, valueText = "25", entryMdText = "Windy") }
+        vm.updateForm { it.copy(startInstant = start, endInstant = end, valueText = "25", valueManuallyEdited = true, entryMdText = "Windy") }
+        composeRule.onNodeWithTag("entry_step_space_action").performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
 
         // 2. Type missing Action "Cycling" and tap Create ‘Cycling’…
@@ -1272,7 +1283,7 @@ class DuospectUiRobolectricTest {
         // Blocked deletion -> inline error, Action & entry remain intact
         composeRule.onNodeWithTag("action_detail_delete_button").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("confirm_delete_action_button").performClick()
+        composeRule.onNodeWithTag("confirm_delete_action_button").performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitUntil(timeoutMillis = 3000) {
             val d = (vm.actionManagerState.value as? ActionManagerState.Open)?.subScreen as? ActionManagerSubScreen.Detail
             d?.deleteError != null
@@ -1324,8 +1335,9 @@ class DuospectUiRobolectricTest {
         composeRule.onNodeWithTag("empty_state_manage_spaces_button").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("create_space_button").performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("create_space_name_input").performTextInput("Daily")
-        composeRule.onNodeWithTag("submit_create_space_button").performClick()
+        composeRule.onNodeWithTag("submit_create_space_button").performSemanticsAction(SemanticsActions.OnClick)
 
         composeRule.waitUntil(timeoutMillis = 3000) {
             vm.timelineState.value.spaces.any { it.name == "Daily" } &&
@@ -1347,9 +1359,11 @@ class DuospectUiRobolectricTest {
 
         // Back to list and join another space via 8-char invite code STUDIO99
         composeRule.onNodeWithTag("space_manager_back_button").performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("join_space_button").performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("join_space_code_input").performTextInput("STUDIO99")
-        composeRule.onNodeWithTag("submit_join_space_button").performClick()
+        composeRule.onNodeWithTag("submit_join_space_button").performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitUntil(timeoutMillis = 3000) {
             vm.timelineState.value.spaces.any { it.id == "s-studio" }
         }
@@ -1361,7 +1375,7 @@ class DuospectUiRobolectricTest {
         composeRule.onNodeWithTag("leave_space_button").assertTextContains("Leave space")
         composeRule.onNodeWithTag("leave_space_button").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("confirm_leave_space_button").performClick()
+        composeRule.onNodeWithTag("confirm_leave_space_button").performSemanticsAction(SemanticsActions.OnClick)
 
         composeRule.waitUntil(timeoutMillis = 3000) {
             vm.timelineState.value.spaces.none { it.id == "s-studio" }
@@ -1430,5 +1444,142 @@ class DuospectUiRobolectricTest {
         assertEquals("#64A8FF", palette.primaryHex)
         assertEquals("#34D399", palette.prospectHex)
         assertEquals("#FBBF24", palette.retrospectHex)
+    }
+
+    @Test
+    fun `polish Req 5 and 6 four-step drawer preselection, measurement values, save without Notes, step jump preservation, and discard confirm`() {
+        val api = FakeDuospectApi().apply {
+            spaces = mutableListOf(
+                Space(id = "s1", name = "Personal"),
+                Space(id = "s2", name = "Work")
+            )
+            actionsBySpace = mutableMapOf(
+                "s1" to mutableListOf(
+                    ActionItem(id = "a-km", space_id = "s1", name = "Running", unit = "km"),
+                    ActionItem(id = "a-count", space_id = "s1", name = "Check-in", unit = null)
+                ),
+                "s2" to mutableListOf(
+                    ActionItem(id = "a-work-km", space_id = "s2", name = "Commute", unit = "km"),
+                    ActionItem(id = "a-work-done", space_id = "s2", name = "Standup", unit = null)
+                )
+            )
+            entriesBySpace = mutableMapOf("s1" to mutableListOf(), "s2" to mutableListOf())
+        }
+        val nowIso = "2026-12-07T10:00:00Z"
+        val nowMs = Instant.parse(nowIso).toEpochMilli()
+        val vm = createViewModel(api, nowIso = nowIso)
+        mountFullSignedInApp(vm, nowMs)
+
+        composeRule.waitUntil(3000) { vm.timelineState.value.spaces.size == 2 && !vm.timelineState.value.isLoading }
+        composeRule.waitForIdle()
+
+        // 1. Open New Entry -> select Space s2 + measurement Action Commute (km)
+        composeRule.onNodeWithTag("new_entry_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("entry_step_space_action").assertExists()
+        vm.onFormSpaceSelected("s2")
+        composeRule.waitUntil(3000) {
+            ((vm.sheetState.value as? EntrySheetState.Form)?.form?.actionsState as? ActionsLoadState.Loaded)?.actions?.size == 2
+        }
+        val standup = ((vm.sheetState.value as EntrySheetState.Form).form.actionsState as ActionsLoadState.Loaded)
+            .actions.first { it.id == "a-work-done" }
+        val commute = ((vm.sheetState.value as EntrySheetState.Form).form.actionsState as ActionsLoadState.Loaded)
+            .actions.first { it.id == "a-work-km" }
+
+        // Selecting unitless Action fills "1"; switching to measurement Action leaves value blank
+        vm.onActionSuggestionSelected(standup)
+        assertEquals("1", (vm.sheetState.value as EntrySheetState.Form).form.valueText)
+        vm.onActionSuggestionSelected(commute)
+        assertEquals("", (vm.sheetState.value as EntrySheetState.Form).form.valueText)
+
+        // Jump straight to Step 3 (Value & Label), enter measurement, save directly without visiting Notes
+        composeRule.onNodeWithTag("entry_step_value_label").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("entry_value_input").performTextInput("12.5")
+        composeRule.onNodeWithTag("save_entry_button").assertExists()
+        composeRule.onNodeWithTag("save_entry_button").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitUntil(3000) {
+            vm.sheetState.value is EntrySheetState.Closed && api.entriesBySpace["s2"]!!.size == 1
+        }
+        assertEquals(12.5, api.entriesBySpace["s2"]!!.first().value, 0.001)
+
+        // 2. Reopen New Entry -> last successfully used Space s2 is preselected!
+        composeRule.onNodeWithTag("new_entry_button").performClick()
+        composeRule.waitUntil(3000) {
+            (vm.sheetState.value as? EntrySheetState.Form)?.form?.actionsState is ActionsLoadState.Loaded
+        }
+        assertEquals("s2", (vm.sheetState.value as EntrySheetState.Form).form.selectedSpaceId)
+        vm.onActionSuggestionSelected(commute)
+
+        // Step 2: Time & Mode -> zero-duration supported, start moving across now updates mode UNTIL manual choice
+        composeRule.onNodeWithTag("entry_step_time_mode").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        val futureStart = Instant.parse("2026-12-07T14:00:00Z")
+        val pastStart = Instant.parse("2026-12-07T07:00:00Z")
+        vm.onFormStartInstantChanged(futureStart)
+        vm.onFormEndInstantChanged(futureStart) // 0s zero-duration instant
+        composeRule.waitForIdle()
+        assertEquals(EntryMode.PROSPECT, (vm.sheetState.value as EntrySheetState.Form).form.mode)
+        composeRule.onNodeWithText("0s (instant)").assertIsDisplayed()
+
+        // Moving back across now auto-updates to RETROSPECT
+        vm.onFormStartInstantChanged(pastStart)
+        assertEquals(EntryMode.RETROSPECT, (vm.sheetState.value as EntrySheetState.Form).form.mode)
+
+        // Explicitly choose PROSPECT -> subsequent crossing of now MUST NOT overwrite manual choice
+        composeRule.onNodeWithTag("mode_button_prospect").performSemanticsAction(SemanticsActions.OnClick)
+        vm.onFormStartInstantChanged(futureStart)
+        vm.onFormStartInstantChanged(pastStart)
+        assertEquals(EntryMode.PROSPECT, (vm.sheetState.value as EntrySheetState.Form).form.mode)
+
+        // Step 3: enter Value & Label
+        composeRule.onNodeWithTag("entry_next_step_button").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("entry_value_input").performTextInput("4.2")
+        composeRule.onNodeWithTag("entry_label_input").performTextInput("Evening bike")
+
+        // Step 4: Notes ("Notes" visible label for entry_md) + collapsed Metadata
+        composeRule.onNodeWithTag("entry_next_step_button").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Notes").assertIsDisplayed()
+        composeRule.onNodeWithTag("entry_metadata_input").assertDoesNotExist()
+        composeRule.onNodeWithTag("entry_notes_input").performTextInput("Steady tailwind")
+        composeRule.onNodeWithTag("metadata_accordion_toggle").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("entry_metadata_input").performTextInput("""{"wind":"light"}""")
+
+        // Move back and forth across steps -> all inputs preserved
+        composeRule.onNodeWithTag("entry_back_step_button").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.onNodeWithTag("entry_back_step_button").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.onNodeWithTag("entry_step_notes_metadata").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        val preserved = (vm.sheetState.value as EntrySheetState.Form).form
+        assertEquals("4.2", preserved.valueText)
+        assertEquals("Evening bike", preserved.labelText)
+        assertEquals("Steady tailwind", preserved.entryMdText)
+        assertEquals("""{"wind":"light"}""", preserved.metadataText)
+        assertEquals(EntryMode.PROSPECT, preserved.mode)
+
+        // Missing required field jumps user to earliest invalid step (SPACE_ACTION) with inline explanation
+        vm.onClearSelectedAction()
+        composeRule.onNodeWithTag("save_entry_button").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        val afterInvalid = (vm.sheetState.value as EntrySheetState.Form).form
+        assertEquals(EntryFormStep.SPACE_ACTION, afterInvalid.currentStep)
+        assertTrue(afterInvalid.fieldErrors.containsKey("action"))
+
+        // Closing dirty draft shows compact inline discard confirmation (no stacked sheets)
+        composeRule.onNodeWithTag("entry_drawer_close_button").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("discard_draft_confirm_view").assertIsDisplayed()
+        composeRule.onNodeWithTag("keep_editing_draft_button").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        assertEquals("Evening bike", (vm.sheetState.value as EntrySheetState.Form).form.labelText)
+
+        composeRule.onNodeWithTag("entry_drawer_close_button").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("confirm_discard_draft_button").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        assertEquals(EntrySheetState.Closed, vm.sheetState.value)
     }
 }

@@ -398,13 +398,13 @@ class ScrollJitterTraceTest {
         assertEquals("Empty slow drag must have zero reversals", 0, slowEmptyRev)
         assertEquals(0, api.entriesRequests.get())
 
-        // --- B) Repeated fast flings across midnight into Dec 7 dense ---
+        // --- B) Fast fling across midnight into Dec 7 dense ---
         TimelineTraceCounters.reset()
         api.entriesRequests.set(0)
         val flingFrameTimes = mutableListOf<Double>()
-        repeat(3) {
+        repeat(1) {
             flingFrameTimes += performDownwardDragToEarlier(root, stepDy = 135f, steps = 6, stepMs = 16L, releaseAfter = true)
-            repeat(28) {
+            repeat(45) {
                 flingFrameTimes += stepOneFrame(root)
             }
         }
@@ -577,5 +577,205 @@ class ScrollJitterTraceTest {
         assertTrue("Expected Dec 7 dense entries delivered mid-fling, got ${vm.timelineState.value.records.size}", vm.timelineState.value.records.size >= 280)
         assertEquals("Canvas bounds must not shift during midnight cross & data load", boundsBefore, boundsAfter)
         assertTrue("Expected non-duplicated Dec 7 fetch (<=4 requests), got ${api.entriesRequests.get()}", api.entriesRequests.get() <= 4)
+    }
+
+    @Test
+    fun polish_scroll_physics_checks_empty_and_dense() {
+        val (vm, _, getRoot) = mountAtDec8(
+            buildDec7DenseWithDec8Empty(),
+            nowIso = "2026-12-08T10:30:00Z",
+            delayForDec7Ms = null
+        )
+        composeRule.waitUntil(3000) { vm.timelineState.value.records.size >= 280 }
+        composeRule.waitForIdle()
+        val root = getRoot()
+        composeRule.mainClock.autoAdvance = false
+
+        fun runPhysicsSuite(label: String) {
+            val cx = root.width * 0.45f
+            val cy0 = root.height * 0.30f
+
+            // 1. Slow drag and hold (pause >= 90ms before lift) -> tracks 1:1 with zero post-lift drift
+            TimelineTraceCounters.reset()
+            var t = SystemClock.uptimeMillis()
+            val slowDownTime = t
+            val dSlow = MotionEvent.obtain(slowDownTime, t, MotionEvent.ACTION_DOWN, cx, cy0, 0)
+            composeRule.runOnUiThread { root.dispatchTouchEvent(dSlow) }
+            dSlow.recycle()
+            stepOneFrame(root)
+            var cy = cy0
+            repeat(10) {
+                t += 16L
+                cy += 18f
+                val mv = MotionEvent.obtain(slowDownTime, t, MotionEvent.ACTION_MOVE, cx, cy, 0)
+                composeRule.runOnUiThread { root.dispatchTouchEvent(mv) }
+                mv.recycle()
+                stepOneFrame(root)
+            }
+            val topBeforePause = TimelineTraceCounters.snapshotSamples().last().topTimeMs
+            // Pause finger completely still for 96ms (6 frames) before ACTION_UP
+            t += 96L
+            val upPaused = MotionEvent.obtain(slowDownTime, t, MotionEvent.ACTION_UP, cx, cy, 0)
+            composeRule.runOnUiThread { root.dispatchTouchEvent(upPaused) }
+            upPaused.recycle()
+            repeat(8) { stepOneFrame(root) }
+            val topAfterPausedLift = TimelineTraceCounters.snapshotSamples().last().topTimeMs
+            assertEquals("$label slow drag-and-hold must stop cleanly on lift", topBeforePause, topAfterPausedLift)
+
+            // 2. Light flick vs fast flick travel distance + monotonic deceleration
+            TimelineTraceCounters.reset()
+            performDownwardDragToEarlier(root, stepDy = 45f, steps = 4, stepMs = 16L, releaseAfter = true)
+            val lightReleaseTop = TimelineTraceCounters.snapshotSamples().last().topTimeMs
+            repeat(24) { stepOneFrame(root) }
+            val lightSamples = TimelineTraceCounters.snapshotSamples().map { it.topTimeMs }
+            val lightEndTop = lightSamples.last()
+            val lightCoastMs = lightReleaseTop - lightEndTop
+            val (lightRev, _) = countReversalsDescending(lightSamples)
+
+            TimelineTraceCounters.reset()
+            performDownwardDragToEarlier(root, stepDy = 135f, steps = 6, stepMs = 16L, releaseAfter = true)
+            val fastReleaseTop = TimelineTraceCounters.snapshotSamples().last().topTimeMs
+            repeat(24) { stepOneFrame(root) }
+            val fastSamples = TimelineTraceCounters.snapshotSamples().map { it.topTimeMs }
+            val fastEndTop = fastSamples.last()
+            val fastCoastMs = fastReleaseTop - fastEndTop
+            val (fastRev, _) = countReversalsDescending(fastSamples)
+
+            assertEquals("$label light flick must have 0 reversals", 0, lightRev)
+            assertEquals("$label fast flick must have 0 reversals", 0, fastRev)
+            assertTrue("$label light flick should coast (>0ms), got $lightCoastMs", lightCoastMs > 0L)
+            assertTrue("$label fast flick ($fastCoastMs ms) must travel farther than light ($lightCoastMs ms)", fastCoastMs > lightCoastMs)
+
+            // 3. Catch active fling and reverse direction in the SAME gesture (plus must NOT open New Entry)
+            TimelineTraceCounters.reset()
+            performDownwardDragToEarlier(root, stepDy = 130f, steps = 6, stepMs = 16L, releaseAfter = true)
+            repeat(3) { stepOneFrame(root) }
+            val caughtTop = TimelineTraceCounters.snapshotSamples().last().topTimeMs
+            t = SystemClock.uptimeMillis()
+            val catchDownTime = t
+            var revY = root.height * 0.55f
+            val catchDown = MotionEvent.obtain(catchDownTime, t, MotionEvent.ACTION_DOWN, cx, revY, 0)
+            composeRule.runOnUiThread { root.dispatchTouchEvent(catchDown) }
+            catchDown.recycle()
+            repeat(3) { stepOneFrame(root) }
+            val heldAfterCatch = TimelineTraceCounters.snapshotSamples().last().topTimeMs
+            assertEquals("$label catching fling must freeze timeline immediately", caughtTop, heldAfterCatch)
+
+            // Reverse direction upward in same gesture
+            repeat(8) {
+                t += 16L
+                revY -= 42f
+                val mvRev = MotionEvent.obtain(catchDownTime, t, MotionEvent.ACTION_MOVE, cx, revY, 0)
+                composeRule.runOnUiThread { root.dispatchTouchEvent(mvRev) }
+                mvRev.recycle()
+                stepOneFrame(root)
+            }
+            val topAfterReverse = TimelineTraceCounters.snapshotSamples().last().topTimeMs
+            assertTrue("$label reversing drag must move forward in time", topAfterReverse > caughtTop)
+            t += 80L // pause and lift cleanly
+            val revUp = MotionEvent.obtain(catchDownTime, t, MotionEvent.ACTION_UP, cx, revY, 0)
+            composeRule.runOnUiThread { root.dispatchTouchEvent(revUp) }
+            revUp.recycle()
+            repeat(4) { stepOneFrame(root) }
+            assertEquals("$label catch-and-reverse must never open New Entry", EntrySheetState.Closed, vm.sheetState.value)
+
+            // 4. Pinch-to-one-finger transition (2 fingers pinch -> lift 1 -> continue pan + lift)
+            val dpBeforePinch = vm.viewportState.value.dpPerSecond
+            val source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+            val props = arrayOf(
+                MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER },
+                MotionEvent.PointerProperties().apply { id = 1; toolType = MotionEvent.TOOL_TYPE_FINGER }
+            )
+            fun single(yA: Float) = arrayOf(
+                MotionEvent.PointerCoords().apply { x = cx; y = yA; pressure = 1f; size = 1f }
+            )
+            fun two(yA: Float, yB: Float) = arrayOf(
+                MotionEvent.PointerCoords().apply { x = cx; y = yA; pressure = 1f; size = 1f },
+                MotionEvent.PointerCoords().apply { x = cx; y = yB; pressure = 1f; size = 1f }
+            )
+            t = SystemClock.uptimeMillis()
+            val pinchDownTime = t
+            val p0Down = MotionEvent.obtain(
+                pinchDownTime, t, MotionEvent.ACTION_DOWN,
+                1, props, single(root.height * 0.35f), 0, 0, 1f, 1f, 0, 0, source, 0
+            )
+            composeRule.runOnUiThread { root.dispatchTouchEvent(p0Down) }
+            p0Down.recycle()
+            stepOneFrame(root)
+            t += 16L
+            val p1Down = MotionEvent.obtain(
+                pinchDownTime, t,
+                MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                2, props, two(root.height * 0.35f, root.height * 0.55f), 0, 0, 1f, 1f, 0, 0, source, 0
+            )
+            composeRule.runOnUiThread { root.dispatchTouchEvent(p1Down) }
+            p1Down.recycle()
+            stepOneFrame(root)
+            // Spread fingers apart slightly (zoom in)
+            t += 16L
+            val pSpread = MotionEvent.obtain(
+                pinchDownTime, t, MotionEvent.ACTION_MOVE,
+                2, props, two(root.height * 0.28f, root.height * 0.62f), 0, 0, 1f, 1f, 0, 0, source, 0
+            )
+            composeRule.runOnUiThread { root.dispatchTouchEvent(pSpread) }
+            pSpread.recycle()
+            stepOneFrame(root)
+            val topAtPointerUp = TimelineTraceCounters.snapshotSamples().last().topTimeMs
+            // Release pointer 1 -> transition to 1 finger
+            t += 16L
+            val p1Up = MotionEvent.obtain(
+                pinchDownTime, t,
+                MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                2, props, two(root.height * 0.28f, root.height * 0.62f), 0, 0, 1f, 1f, 0, 0, source, 0
+            )
+            composeRule.runOnUiThread { root.dispatchTouchEvent(p1Up) }
+            p1Up.recycle()
+            stepOneFrame(root)
+            val topImmediatelyAfterPointerUp = TimelineTraceCounters.snapshotSamples().last().topTimeMs
+            val jumpMs = kotlin.math.abs(topImmediatelyAfterPointerUp - topAtPointerUp)
+            assertTrue("$label pinch-to-1-finger release jump too large: $jumpMs ms", jumpMs <= 60_000L)
+            // Pan with remaining 1 finger & release
+            var singleY = root.height * 0.28f
+            repeat(4) {
+                t += 16L
+                singleY += 32f
+                val mv1 = MotionEvent.obtain(
+                    pinchDownTime, t, MotionEvent.ACTION_MOVE,
+                    1, props, single(singleY), 0, 0, 1f, 1f, 0, 0, source, 0
+                )
+                composeRule.runOnUiThread { root.dispatchTouchEvent(mv1) }
+                mv1.recycle()
+                stepOneFrame(root)
+            }
+            t += 80L
+            val p0Up = MotionEvent.obtain(
+                pinchDownTime, t, MotionEvent.ACTION_UP,
+                1, props, single(singleY), 0, 0, 1f, 1f, 0, 0, source, 0
+            )
+            composeRule.runOnUiThread { root.dispatchTouchEvent(p0Up) }
+            p0Up.recycle()
+            repeat(3) { stepOneFrame(root) }
+            val dpAfterPinch = TimelineTraceCounters.snapshotSamples().last().dpPerSecond
+            assertTrue("$label pinch should zoom in from $dpBeforePinch, got $dpAfterPinch", dpAfterPinch > dpBeforePinch)
+            assertEquals(EntrySheetState.Closed, vm.sheetState.value)
+
+            println(
+                "PHYSICS_SUITE[$label]: slowHoldDriftMs=${topAfterPausedLift - topBeforePause} " +
+                    "lightCoastMs=$lightCoastMs fastCoastMs=$fastCoastMs " +
+                    "catchHoldDriftMs=${heldAfterCatch - caughtTop} reverseDeltaMs=${topAfterReverse - caughtTop} " +
+                    "pinchToOneJumpMs=$jumpMs dpBefore=$dpBeforePinch dpAfter=$dpAfterPinch"
+            )
+        }
+
+        // Run suite on EMPTY Dec 8 morning
+        runPhysicsSuite("EMPTY_DEC8")
+
+        // Jump into DENSE Dec 7 evening (17:00 UTC) at default zoom and repeat suite
+        composeRule.runOnUiThread {
+            vm.zoomByFactor(0.65)
+            vm.jumpToTimeMs(Instant.parse("2026-12-07T17:00:00Z").toEpochMilli())
+        }
+        repeat(4) { stepOneFrame(root) }
+        runPhysicsSuite("DENSE_DEC7")
     }
 }

@@ -51,10 +51,14 @@ import com.example.data.prefs.SharedPreferencesSpacePresentationStore
 import com.example.data.prefs.SpacePresentationStore
 import com.example.data.repo.DuospectRepository
 import com.example.domain.SpaceDisplayMode
+import com.example.domain.TimelineCoordinateMath
+import com.example.domain.TimelineTraceCounters
 import com.example.ui.components.ActionManagerOverlay
+import com.example.ui.components.DuospectHeaderTokens
 import com.example.ui.components.EntryBottomSheets
 import com.example.ui.components.SpaceManagerOverlay
 import com.example.ui.screens.TimelineScreen
+import com.example.ui.theme.DuospectMotion
 import com.example.ui.theme.DuospectTheme
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
@@ -95,6 +99,7 @@ private class RevFakeApi(
     var profileId: String = "u1"
 ) : DuospectApi {
     val fetchedWindows = mutableListOf<String>()
+    val createdEntryPayloads = mutableListOf<JsonObject>()
     var delayForDateIso: Pair<String, Long>? = null
 
     override suspend fun getProfile() = Profile(id = profileId, display_name = "Alex")
@@ -132,7 +137,20 @@ private class RevFakeApi(
         return matching.subList(offset, minOf(matching.size, offset + limit))
     }
 
-    override suspend fun createEntry(payload: JsonObject): EntryItem = entriesBySpace.values.flatten().first()
+    override suspend fun createEntry(payload: JsonObject): EntryItem {
+        createdEntryPayloads.add(payload)
+        return entriesBySpace.values.flatten().firstOrNull() ?: EntryItem(
+            id = "e-created",
+            space_id = spaces.first().id,
+            action_id = "a1",
+            created_by = "u1",
+            mode = EntryMode.RETROSPECT,
+            label = null,
+            value = 1.0,
+            start_time = "2026-12-07T08:00:00Z",
+            end_time = "2026-12-07T08:30:00Z"
+        )
+    }
     override suspend fun updateEntry(payload: JsonObject): EntryItem = entriesBySpace.values.flatten().first()
 
     override suspend fun deleteEntry(entryId: String): DeleteEntryResponse {
@@ -218,6 +236,7 @@ class DuospectRevisionRobolectricTest {
                             onScrollByViewportFraction = vm::scrollByViewportFraction,
                             onRefresh = { vm.refreshTimeline(true) },
                             onNewEntryClick = vm::openNewEntrySheet,
+                            onEmptyTimeClick = vm::openNewEntryAtTime,
                             onEntryClick = vm::openEntryDetail,
                             onSpaceBlockClick = vm::openSpaceBlockDetail,
                             onAmbiguousCandidatesClick = vm::openCandidatePicker,
@@ -247,6 +266,13 @@ class DuospectRevisionRobolectricTest {
                             onActionSuggestionSelected = vm::onActionSuggestionSelected,
                             onClearSelectedAction = vm::onClearSelectedAction,
                             onCreateActionFromQuery = vm::openCreateActionFromEntryForm,
+                            onFormStepSelected = vm::onFormStepSelected,
+                            onNextFormStep = vm::onNextFormStep,
+                            onPreviousFormStep = vm::onPreviousFormStep,
+                            onFormModeSelected = vm::onFormModeSelected,
+                            onStartInstantChanged = vm::onFormStartInstantChanged,
+                            onEndInstantChanged = vm::onFormEndInstantChanged,
+                            onFormValueChanged = vm::onFormValueChanged,
                             onUpdateForm = vm::updateForm,
                             onSubmitForm = vm::submitForm
                         )
@@ -784,16 +810,19 @@ class DuospectRevisionRobolectricTest {
         val densityPx = hostView!!.resources.displayMetrics.density
         assertTrue(dateBounds.height >= 48f * densityPx - 1f)
 
-        // 3. Three floating circular controls have equal diameter (52dp), centered Spaces, no bottom divider
+        // 3. Three floating controls have equal height (52dp), wider centered Spaces pill with visible text, Profile & New entry circular
         val barBounds = composeRule.onNodeWithTag("bottom_controls_bar").fetchSemanticsNode().boundsInRoot
         val profileBounds = composeRule.onNodeWithTag("account_button").fetchSemanticsNode().boundsInRoot
         val spacesBounds = composeRule.onNodeWithTag("spaces_selector_button").fetchSemanticsNode().boundsInRoot
         val newBounds = composeRule.onNodeWithTag("new_entry_button").fetchSemanticsNode().boundsInRoot
         assertEquals(profileBounds.width, profileBounds.height, 1f)
-        assertEquals(profileBounds.width, spacesBounds.width, 1f)
+        assertEquals(newBounds.width, newBounds.height, 1f)
         assertEquals(profileBounds.width, newBounds.width, 1f)
+        assertEquals(profileBounds.height, spacesBounds.height, 1f)
         assertEquals(spacesBounds.height, newBounds.height, 1f)
-        assertTrue(profileBounds.width >= 48f * densityPx - 1f)
+        assertTrue("Spaces pill should be wider than circular Profile button", spacesBounds.width > profileBounds.width + 10f)
+        composeRule.onNodeWithTag("spaces_selector_button").assertTextContains("Spaces")
+        assertTrue(profileBounds.height >= 48f * densityPx - 1f)
         assertTrue(abs(spacesBounds.center.x - barBounds.center.x) <= 2f)
 
         // Touch in the gap between Profile and Spaces via root view reaches the timeline_canvas underneath!
@@ -900,5 +929,223 @@ class DuospectRevisionRobolectricTest {
         composeRule.waitUntil(3000) {
             runCatching { composeRule.onNodeWithTag("back_to_now_button").assertDoesNotExist(); true }.getOrDefault(false)
         }
+    }
+
+    @Test
+    fun `polish Req 1 header height tokens 72dp vs 48dp, cached gradient within day, and post-header zoom bounds`() {
+        val entries = mutableListOf(
+            EntryItem("e1", "s1", "a1", "u1", EntryMode.RETROSPECT, "Morning", 1.0, "2026-12-07T08:00:00Z", "2026-12-07T09:00:00Z", action_name = "Focus")
+        )
+        val api = RevFakeApi(
+            spaces = mutableListOf(Space("s1", "Life")),
+            actionsBySpace = mutableMapOf("s1" to mutableListOf(ActionItem("a1", "s1", "Focus"))),
+            entriesBySpace = mutableMapOf("s1" to entries)
+        )
+        val nowIso = "2026-12-07T10:00:00Z"
+        val nowMs = Instant.parse(nowIso).toEpochMilli()
+        val vmStandard = buildVm(api, nowIso = nowIso)
+        var hostStandard: View? = null
+        mountApp(vmStandard, nowMs, widthDp = 411, heightDp = 915) { hostStandard = it }
+
+        composeRule.waitUntil(3000) { !vmStandard.timelineState.value.isLoading }
+        composeRule.waitForIdle()
+
+        val densityPx = hostStandard!!.resources.displayMetrics.density
+        val headerBounds = composeRule.onNodeWithTag("daily_summary_bar").fetchSemanticsNode().boundsInRoot
+        val canvasBounds = composeRule.onNodeWithTag("timeline_canvas").fetchSemanticsNode().boundsInRoot
+        assertEquals(DuospectHeaderTokens.DefaultHeight.value * densityPx, headerBounds.height, 2f)
+        assertEquals(headerBounds.bottom, canvasBounds.top, 2f)
+        assertTrue(
+            "Viewport height should reflect actual post-header timeline area (${canvasBounds.height / densityPx}dp)",
+            abs(vmStandard.viewportState.value.viewportHeightDp - (canvasBounds.height / densityPx)) <= 1.5f
+        )
+
+        // Zoom bounds (5.5h .. 11h) measured against actual post-header viewport height
+        val vpDp = vmStandard.viewportState.value.viewportHeightDp
+        vmStandard.zoomByFactor(10.0, 0.5f)
+        assertEquals(5.5, (vpDp / vmStandard.viewportState.value.dpPerSecond) / 3600.0, 0.05)
+        vmStandard.zoomByFactor(0.1, 0.5f)
+        assertEquals(11.0, (vpDp / vmStandard.viewportState.value.dpPerSecond) / 3600.0, 0.05)
+
+        // Same-day scroll and pinch do not recompute daily summary gradient stops
+        TimelineTraceCounters.enabled = true
+        TimelineTraceCounters.reset()
+        vmStandard.scrollByViewportFraction(0.10)
+        vmStandard.zoomByFactor(1.15, 0.5f)
+        composeRule.waitForIdle()
+        assertEquals(0, TimelineTraceCounters.dailySummaryComputations.get())
+        TimelineTraceCounters.enabled = false
+
+        // Short screen breakpoint check via token
+        assertEquals(DuospectHeaderTokens.ShortScreenHeight, DuospectHeaderTokens.resolveHeaderHeight(560.dp))
+        assertEquals(DuospectHeaderTokens.DefaultHeight, DuospectHeaderTokens.resolveHeaderHeight(640.dp))
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w360dp-h560dp-420dpi")
+    fun `polish Req 1 short screen below 640dp reduces header height to 48dp`() {
+        val api = RevFakeApi(
+            spaces = mutableListOf(Space("s1", "Life")),
+            actionsBySpace = mutableMapOf("s1" to mutableListOf(ActionItem("a1", "s1", "Focus"))),
+            entriesBySpace = mutableMapOf("s1" to mutableListOf())
+        )
+        val nowIso = "2026-12-07T10:00:00Z"
+        val nowMs = Instant.parse(nowIso).toEpochMilli()
+        val vmShort = buildVm(api, nowIso = nowIso)
+        var hostShort: View? = null
+        mountApp(vmShort, nowMs, widthDp = 360, heightDp = 560) { hostShort = it }
+        composeRule.waitUntil(3000) { !vmShort.timelineState.value.isLoading }
+        composeRule.waitForIdle()
+        val densityPx = hostShort!!.resources.displayMetrics.density
+        val shortHeaderBounds = composeRule.onNodeWithTag("daily_summary_bar").fetchSemanticsNode().boundsInRoot
+        assertEquals(DuospectHeaderTokens.ShortScreenHeight.value * densityPx, shortHeaderBounds.height, 2f)
+    }
+
+    @Test
+    fun `polish Req 4 empty time tap yesterday 18_30 Retrospect, tomorrow 09_00 Prospect, at now Retrospect, zero writes`() {
+        val existing = EntryItem(
+            id = "e-keep",
+            space_id = "s1",
+            action_id = "a1",
+            created_by = "u1",
+            mode = EntryMode.RETROSPECT,
+            label = "Existing Block",
+            value = 1.0,
+            start_time = "2026-12-07T08:00:00Z",
+            end_time = "2026-12-07T09:00:00Z",
+            action_name = "Focus"
+        )
+        val api = RevFakeApi(
+            spaces = mutableListOf(Space("s1", "Life")),
+            actionsBySpace = mutableMapOf("s1" to mutableListOf(ActionItem("a1", "s1", "Focus"))),
+            entriesBySpace = mutableMapOf("s1" to mutableListOf(existing))
+        )
+        val nowIso = "2026-12-07T12:00:00Z"
+        val nowMs = Instant.parse(nowIso).toEpochMilli()
+        val vm = buildVm(api, nowIso = nowIso)
+        var hostView: View? = null
+        mountApp(vm, nowMs) { hostView = it }
+
+        composeRule.waitUntil(3000) { !vm.timelineState.value.isLoading }
+        composeRule.waitForIdle()
+
+        val density = hostView!!.resources.displayMetrics.density
+        val canvasBounds = composeRule.onNodeWithTag("timeline_canvas").fetchSemanticsNode().boundsInRoot
+
+        fun tapCanvasAtInstant(targetIso: String) {
+            val targetMs = Instant.parse(targetIso).toEpochMilli()
+            // Position target roughly in the middle of the timeline so we tap empty vertical space safely
+            val spanMs = vm.viewportState.value.visibleDurationMs()
+            vm.jumpToTimeMs(targetMs - spanMs / 2L)
+            composeRule.waitForIdle()
+            val topMs = vm.viewportState.value.topTimeMs
+            val pxPerMs = (vm.viewportState.value.dpPerSecond * density) / 1000.0
+            val tapYLocal = TimelineCoordinateMath.timeToY(targetMs, topMs, pxPerMs)
+            val tapXRoot = canvasBounds.left + canvasBounds.width * 0.65f
+            val tapYRoot = canvasBounds.top + tapYLocal
+            val t = SystemClock.uptimeMillis()
+            val down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, tapXRoot, tapYRoot, 0)
+            val up = MotionEvent.obtain(t, t + 24L, MotionEvent.ACTION_UP, tapXRoot, tapYRoot, 0)
+            composeRule.runOnUiThread {
+                hostView!!.dispatchTouchEvent(down)
+                hostView!!.dispatchTouchEvent(up)
+            }
+            down.recycle()
+            up.recycle()
+            composeRule.waitForIdle()
+        }
+
+        // 1. Tap yesterday 18:30 -> Retrospect draft with ~18:30 instant and ZERO server writes
+        tapCanvasAtInstant("2026-12-06T18:30:00Z")
+        val yestForm = (vm.sheetState.value as EntrySheetState.Form).form
+        assertEquals(EntryMode.RETROSPECT, yestForm.mode)
+        assertTrue(abs(yestForm.startInstant.toEpochMilli() - Instant.parse("2026-12-06T18:30:00Z").toEpochMilli()) <= 120_000L)
+        assertTrue(api.createdEntryPayloads.isEmpty())
+        vm.closeSheet()
+        composeRule.waitForIdle()
+
+        // 2. Tap tomorrow 09:00 -> Prospect draft with ~09:00 instant
+        tapCanvasAtInstant("2026-12-08T09:00:00Z")
+        val tmrwForm = (vm.sheetState.value as EntrySheetState.Form).form
+        assertEquals(EntryMode.PROSPECT, tmrwForm.mode)
+        assertTrue(abs(tmrwForm.startInstant.toEpochMilli() - Instant.parse("2026-12-08T09:00:00Z").toEpochMilli()) <= 120_000L)
+        vm.closeSheet()
+        composeRule.waitForIdle()
+
+        // 3. Direct call / tap right at now -> Retrospect, and floating New entry button -> now + Retrospect
+        vm.openNewEntryAtTime(nowMs)
+        val atNowForm = (vm.sheetState.value as EntrySheetState.Form).form
+        assertEquals(EntryMode.RETROSPECT, atNowForm.mode)
+        assertEquals(Instant.ofEpochMilli(nowMs), atNowForm.startInstant)
+        vm.closeSheet()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("new_entry_button").performClick()
+        composeRule.waitForIdle()
+        val fabForm = (vm.sheetState.value as EntrySheetState.Form).form
+        assertEquals(EntryMode.RETROSPECT, fabForm.mode)
+        assertEquals(Instant.ofEpochMilli(nowMs), fabForm.startInstant)
+        vm.closeSheet()
+        composeRule.waitForIdle()
+
+        // 4. Existing entry keeps its detail tap behavior (08:00..09:00 dec 7)
+        vm.jumpToTimeMs(Instant.parse("2026-12-07T07:00:00Z").toEpochMilli())
+        composeRule.waitForIdle()
+        val entryBounds = composeRule.onNodeWithTag("timeline_entry_e-keep").fetchSemanticsNode().boundsInRoot
+        val tHit = SystemClock.uptimeMillis()
+        val dHit = MotionEvent.obtain(tHit, tHit, MotionEvent.ACTION_DOWN, entryBounds.center.x, entryBounds.center.y, 0)
+        val uHit = MotionEvent.obtain(tHit, tHit + 20L, MotionEvent.ACTION_UP, entryBounds.center.x, entryBounds.center.y, 0)
+        composeRule.runOnUiThread {
+            hostView!!.dispatchTouchEvent(dHit)
+            hostView!!.dispatchTouchEvent(uHit)
+        }
+        dHit.recycle()
+        uHit.recycle()
+        composeRule.waitForIdle()
+        assertTrue(vm.sheetState.value is EntrySheetState.Detail)
+        vm.closeSheet()
+
+        // 5. Drag gesture on empty space NEVER creates draft
+        val tDrag = SystemClock.uptimeMillis()
+        val cx = canvasBounds.left + canvasBounds.width * 0.7f
+        val dDrag = MotionEvent.obtain(tDrag, tDrag, MotionEvent.ACTION_DOWN, cx, canvasBounds.center.y, 0)
+        val mDrag = MotionEvent.obtain(tDrag, tDrag + 16L, MotionEvent.ACTION_MOVE, cx, canvasBounds.center.y + 80f, 0)
+        val uDrag = MotionEvent.obtain(tDrag, tDrag + 32L, MotionEvent.ACTION_UP, cx, canvasBounds.center.y + 80f, 0)
+        composeRule.runOnUiThread {
+            hostView!!.dispatchTouchEvent(dDrag)
+            hostView!!.dispatchTouchEvent(mDrag)
+            hostView!!.dispatchTouchEvent(uDrag)
+        }
+        dDrag.recycle()
+        mDrag.recycle()
+        uDrag.recycle()
+        composeRule.waitForIdle()
+        assertEquals(EntrySheetState.Closed, vm.sheetState.value)
+        assertTrue(api.createdEntryPayloads.isEmpty())
+    }
+
+    @Test
+    fun `polish Req 6 and 7 trimmed copy, calendar plus accessible label, and reduced motion helper`() {
+        val api = RevFakeApi(
+            spaces = mutableListOf(Space("s1", "Life")),
+            actionsBySpace = mutableMapOf("s1" to mutableListOf(ActionItem("a1", "s1", "Focus"))),
+            entriesBySpace = mutableMapOf("s1" to mutableListOf())
+        )
+        val nowMs = Instant.parse("2026-12-07T09:00:00Z").toEpochMilli()
+        val vm = buildVm(api, nowIso = "2026-12-07T09:00:00Z")
+        mountApp(vm, nowMs)
+        composeRule.waitUntil(3000) { !vm.timelineState.value.isLoading }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithContentDescription("New entry").assertIsDisplayed()
+        composeRule.onNodeWithTag("spaces_selector_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("space_selector_sheet").assertIsDisplayed()
+        composeRule.onNodeWithText("Show individual entries (On), continuous blocks (Block), or hide (Off).").assertDoesNotExist()
+        composeRule.onNodeWithText("Life").assertIsDisplayed()
+
+        // Reduced motion collapses transition durations cleanly to 0ms
+        assertEquals(200, DuospectMotion.effectiveDurationMs(DuospectMotion.STEP_DURATION_MS, reducedMotion = false))
+        assertEquals(0, DuospectMotion.effectiveDurationMs(DuospectMotion.STEP_DURATION_MS, reducedMotion = true))
     }
 }

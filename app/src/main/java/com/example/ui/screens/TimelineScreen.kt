@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -9,6 +10,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,7 +30,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.outlined.CalendarToday
 import androidx.compose.material.icons.outlined.Category
 import androidx.compose.material.icons.outlined.FolderOpen
@@ -42,7 +43,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
-import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.DatePickerDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -77,6 +78,8 @@ import com.example.domain.TimelineRecord
 import com.example.ui.TimelineUiState
 import com.example.ui.TimelineViewportState
 import com.example.ui.components.DailySummaryBar
+import com.example.ui.components.DuospectHeaderTokens
+import com.example.ui.components.DuospectIcons
 import com.example.ui.components.FrostedCircleButton
 import com.example.ui.components.FrostedGlassMode
 import com.example.ui.components.FrostedPillSurface
@@ -84,6 +87,8 @@ import com.example.ui.components.SpaceSelectorSheet
 import com.example.ui.components.TimelineCanvas
 import com.example.ui.components.rememberTimelineBackdropState
 import com.example.ui.theme.DuospectColors
+import com.example.ui.theme.DuospectMotion
+import com.example.ui.theme.rememberReducedMotionEnabled
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
@@ -108,6 +113,7 @@ fun TimelineScreen(
     onScrollByViewportFraction: (Double) -> Unit,
     onRefresh: () -> Unit,
     onNewEntryClick: () -> Unit,
+    onEmptyTimeClick: (Long) -> Unit = {},
     onEntryClick: (SpaceEntry) -> Unit,
     onSpaceBlockClick: (SpaceBlock) -> Unit = {},
     onAmbiguousCandidatesClick: (List<TimelineRecord>) -> Unit,
@@ -123,7 +129,6 @@ fun TimelineScreen(
     var showDatePicker by remember { mutableStateOf(false) }
     var showBackToNow by remember { mutableStateOf(false) }
 
-    val density = LocalDensity.current
     val (useBackdropBlur, backdropState) = rememberTimelineBackdropState(frostedGlassMode)
     val hasSpaces = !state.hasNoSpaces && state.spaces.isNotEmpty()
     val currentYear = remember(nowMillisProvider()) {
@@ -138,11 +143,16 @@ fun TimelineScreen(
         modifier = Modifier.fillMaxSize(),
         color = DuospectColors.Background
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            Spacer(modifier = Modifier.windowInsetsTopHeight(WindowInsets.statusBars))
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val headerHeight = DuospectHeaderTokens.resolveHeaderHeight(maxHeight)
+            Column(modifier = Modifier.fillMaxSize()) {
+                Spacer(modifier = Modifier.windowInsetsTopHeight(WindowInsets.statusBars))
 
-            // Top area: two-track midnight-to-midnight daily summary bar
-            DailySummaryBar(summary = state.dailySummary)
+                // Top area: soft Space-colored continuous field below the status-bar inset
+                DailySummaryBar(
+                    summary = state.dailySummary,
+                    headerHeight = headerHeight
+                )
 
             if (!state.noticeMessage.isNullOrBlank()) {
                 StatusBanner(
@@ -230,6 +240,7 @@ fun TimelineScreen(
                             onEntryClick = onEntryClick,
                             onSpaceBlockClick = onSpaceBlockClick,
                             onAmbiguousCandidatesClick = onAmbiguousCandidatesClick,
+                            onEmptyTimeClick = if (hasSpaces) onEmptyTimeClick else null,
                             onAccessibleZoom = onZoomByFactor,
                             onAccessibleScrollFraction = onScrollByViewportFraction,
                             onJumpToNow = onJumpToNow,
@@ -323,40 +334,101 @@ fun TimelineScreen(
                 )
             }
         }
+        }
     }
 
     if (showDatePicker) {
         val initialMillis = state.activeDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
         val pickerState = rememberDatePickerState(initialSelectedDateMillis = initialMillis)
-        DatePickerDialog(
+        val dateSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
             onDismissRequest = { showDatePicker = false },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val selectedMillis = pickerState.selectedDateMillis
-                        if (selectedMillis != null) {
-                            val chosenDate = Instant.ofEpochMilli(selectedMillis)
-                                .atZone(ZoneOffset.UTC)
-                                .toLocalDate()
-                            onJumpToDate(chosenDate)
-                        }
-                        showDatePicker = false
-                    },
-                    modifier = Modifier.testTag("date_picker_confirm_button")
-                ) {
-                    Text("Go")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { showDatePicker = false },
-                    modifier = Modifier.testTag("date_picker_cancel_button")
-                ) {
-                    Text("Cancel")
-                }
-            }
+            sheetState = dateSheetState,
+            containerColor = DuospectColors.Surface,
+            contentColor = DuospectColors.TextPrimary
         ) {
-            DatePicker(state = pickerState)
+            BackHandler(enabled = true) { showDatePicker = false }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .testTag("timeline_date_picker_sheet"),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Jump to date",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = DuospectColors.TextPrimary,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+                DatePicker(
+                    state = pickerState,
+                    title = null,
+                    headline = null,
+                    showModeToggle = false,
+                    colors = DatePickerDefaults.colors(
+                        containerColor = DuospectColors.Surface,
+                        titleContentColor = DuospectColors.TextPrimary,
+                        headlineContentColor = DuospectColors.TextPrimary,
+                        weekdayContentColor = DuospectColors.TextMuted,
+                        subheadContentColor = DuospectColors.TextSecondary,
+                        yearContentColor = DuospectColors.TextPrimary,
+                        currentYearContentColor = DuospectColors.TextPrimary,
+                        selectedYearContentColor = DuospectColors.OnPrimaryFill,
+                        selectedYearContainerColor = DuospectColors.PrimaryFill,
+                        dayContentColor = DuospectColors.TextPrimary,
+                        selectedDayContentColor = DuospectColors.OnPrimaryFill,
+                        selectedDayContainerColor = DuospectColors.PrimaryFill,
+                        todayContentColor = DuospectColors.TextPrimary,
+                        todayDateBorderColor = DuospectColors.BorderStrong
+                    )
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { showDatePicker = false },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("date_picker_cancel_button"),
+                        border = BorderStroke(1.dp, DuospectColors.BorderMuted),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = DuospectColors.TextSecondary
+                        )
+                    ) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = {
+                            val selectedMillis = pickerState.selectedDateMillis
+                            if (selectedMillis != null) {
+                                val chosenDate = Instant.ofEpochMilli(selectedMillis)
+                                    .atZone(ZoneOffset.UTC)
+                                    .toLocalDate()
+                                onJumpToDate(chosenDate)
+                            }
+                            showDatePicker = false
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("date_picker_confirm_button"),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DuospectColors.PrimaryFill,
+                            contentColor = DuospectColors.OnPrimaryFill
+                        )
+                    ) {
+                        Text("Go")
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+            }
         }
     }
 
@@ -380,6 +452,7 @@ fun TimelineScreen(
             containerColor = DuospectColors.Surface,
             contentColor = DuospectColors.TextPrimary
         ) {
+            BackHandler(enabled = true) { showAccountSheet = false }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -393,15 +466,11 @@ fun TimelineScreen(
                     style = MaterialTheme.typography.titleLarge,
                     color = DuospectColors.TextPrimary
                 )
+                val spacesWord = if (state.spaces.size == 1) "space" else "spaces"
                 Text(
-                    text = "Spaces loaded: ${state.spaces.size} • Time zone: ${state.zoneId.id}",
+                    text = "${state.spaces.size} $spacesWord · ${state.zoneId.id}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = DuospectColors.TextSecondary
-                )
-                Text(
-                    text = "Continuous timeline loads 24-hour windows across all Spaces with prefetching and cache eviction (${state.retainedChunkCount} active windows).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = DuospectColors.TextMuted
                 )
 
                 Row(
@@ -559,14 +628,16 @@ private fun BackToNowFloatingPill(
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
+    val reducedMotion = rememberReducedMotionEnabled()
+    val durationMs = DuospectMotion.effectiveDurationMs(180, reducedMotion)
     AnimatedVisibility(
         visible = visible,
-        enter = fadeIn(animationSpec = tween(durationMillis = 180)) +
-            slideInVertically(animationSpec = tween(durationMillis = 180)) {
+        enter = fadeIn(animationSpec = tween(durationMillis = durationMs)) +
+            slideInVertically(animationSpec = tween(durationMillis = durationMs)) {
                 with(density) { 4.dp.roundToPx() }
             },
-        exit = fadeOut(animationSpec = tween(durationMillis = 180)) +
-            slideOutVertically(animationSpec = tween(durationMillis = 180)) {
+        exit = fadeOut(animationSpec = tween(durationMillis = durationMs)) +
+            slideOutVertically(animationSpec = tween(durationMillis = durationMs)) {
                 with(density) { 4.dp.roundToPx() }
             },
         modifier = modifier
@@ -617,6 +688,7 @@ private fun FloatingTimelineControls(
 ) {
     val controlDiameter = 52.dp
     val iconSize = 22.dp
+    val spacesLabel = stringResource(R.string.spaces)
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -644,27 +716,46 @@ private fun FloatingTimelineControls(
             )
         }
 
-        // Center: circular frosted Spaces control mathematically centered on screen
-        FrostedCircleButton(
+        // Center: rounded frosted Spaces pill (layers icon + visible "Spaces" text)
+        FrostedPillSurface(
             onClick = onSpacesClick,
             backdropState = backdropState,
             useBackdropBlur = useBackdropBlur,
-            accessibilityLabel = stringResource(R.string.spaces),
-            diameter = controlDiameter,
+            shape = CircleShape,
             borderColor = DuospectColors.BorderStrong.copy(alpha = 0.85f),
+            shadowElevation = 5.dp,
             modifier = Modifier
                 .align(Alignment.Center)
+                .height(controlDiameter)
+                .defaultMinSize(minWidth = controlDiameter, minHeight = controlDiameter)
+                .semantics {
+                    contentDescription = spacesLabel
+                }
                 .testTag("spaces_selector_button")
         ) {
-            Icon(
-                imageVector = Icons.Outlined.Layers,
-                contentDescription = null,
-                tint = DuospectColors.TextPrimary,
-                modifier = Modifier.size(iconSize)
-            )
+            Row(
+                modifier = Modifier
+                    .height(controlDiameter)
+                    .padding(horizontal = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Layers,
+                    contentDescription = null,
+                    tint = DuospectColors.TextPrimary,
+                    modifier = Modifier.size(iconSize)
+                )
+                Text(
+                    text = spacesLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = DuospectColors.TextPrimary,
+                    maxLines = 1
+                )
+            }
         }
 
-        // Right: circular frosted New entry pencil control (equal diameter, icon size, and touch target)
+        // Right: circular frosted New entry calendar-plus control (equal height, icon size, frost, vertical alignment)
         if (showNewEntryButton) {
             FrostedCircleButton(
                 onClick = onNewEntryClick,
@@ -678,7 +769,7 @@ private fun FloatingTimelineControls(
                     .testTag("new_entry_button")
             ) {
                 Icon(
-                    imageVector = Icons.Filled.Edit,
+                    imageVector = DuospectIcons.CalendarPlus,
                     contentDescription = null,
                     tint = DuospectColors.TextPrimary,
                     modifier = Modifier.size(iconSize)

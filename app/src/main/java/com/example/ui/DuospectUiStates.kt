@@ -36,6 +36,29 @@ sealed interface ActionsLoadState {
     data class Error(val message: String) : ActionsLoadState
 }
 
+enum class EntryFormStep(
+    val title: String,
+    val shortLabel: String,
+    val testTag: String
+) {
+    SPACE_ACTION("Space & Action", "Action", "entry_step_space_action"),
+    TIME_MODE("Time & Mode", "Time", "entry_step_time_mode"),
+    VALUE_LABEL("Value & Label", "Value", "entry_step_value_label"),
+    NOTES_METADATA("Notes & Metadata", "Notes", "entry_step_notes_metadata")
+}
+
+data class EntryDraftBaseline(
+    val selectedSpaceId: String?,
+    val selectedActionId: String?,
+    val mode: EntryMode,
+    val labelText: String,
+    val valueText: String,
+    val startInstant: Instant,
+    val endInstant: Instant,
+    val entryMdText: String,
+    val metadataText: String
+)
+
 data class EntryFormState(
     val editingEntry: SpaceEntry? = null,
     val selectedSpaceId: String? = null,
@@ -44,7 +67,7 @@ data class EntryFormState(
     val actionSuggestionsExpanded: Boolean = false,
     val mode: EntryMode = EntryMode.RETROSPECT,
     val labelText: String = "",
-    val valueText: String = "1",
+    val valueText: String = "",
     val startInstant: Instant,
     val endInstant: Instant,
     val entryMdText: String = "",
@@ -53,8 +76,35 @@ data class EntryFormState(
     val actionsState: ActionsLoadState = ActionsLoadState.Idle,
     val fieldErrors: Map<String, String> = emptyMap(),
     val submitError: String? = null,
-    val isSubmitting: Boolean = false
-)
+    val isSubmitting: Boolean = false,
+    val currentStep: EntryFormStep = EntryFormStep.SPACE_ACTION,
+    val modeManuallySelected: Boolean = false,
+    val valueManuallyEdited: Boolean = false,
+    val baseline: EntryDraftBaseline? = null
+) {
+    fun hasUnsavedEdits(): Boolean {
+        val base = baseline ?: return (
+            selectedActionId != null ||
+                actionQueryText.isNotBlank() ||
+                labelText.isNotBlank() ||
+                valueManuallyEdited ||
+                entryMdText.isNotBlank() ||
+                metadataText.isNotBlank() ||
+                modeManuallySelected
+            )
+        return selectedSpaceId != base.selectedSpaceId ||
+            selectedActionId != base.selectedActionId ||
+            (selectedActionId == null && actionQueryText.isNotBlank()) ||
+            mode != base.mode ||
+            labelText != base.labelText ||
+            (valueManuallyEdited && valueText != base.valueText) ||
+            (editingEntry != null && valueText != base.valueText) ||
+            startInstant != base.startInstant ||
+            endInstant != base.endInstant ||
+            entryMdText != base.entryMdText ||
+            metadataText != base.metadataText
+    }
+}
 
 sealed interface EntrySheetState {
     data object Closed : EntrySheetState

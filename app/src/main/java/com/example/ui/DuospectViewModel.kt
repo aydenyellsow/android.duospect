@@ -19,6 +19,7 @@ import com.example.data.repo.WindowTimelineSnapshot
 import com.example.data.repo.WriteOutcome
 import com.example.domain.ActionColorHelper
 import com.example.domain.ActionValidator
+import com.example.domain.ActionValueDefaults
 import com.example.domain.DailySummaryEngine
 import com.example.domain.DailySummaryState
 import com.example.domain.EntryValidator
@@ -977,16 +978,54 @@ class DuospectViewModel(
     // ---- Entry Sheet & Autocomplete Flows ----
 
     fun openNewEntrySheet() {
-        val spaces = _timelineState.value.spaces
-        val preselectedSpaceId = if (spaces.size == 1) spaces.first().id else null
-        val vp = _viewportState.value
         val nowMs = clockNowMillis()
-        val visStart = vp.topTimeMs
-        val visEnd = vp.visibleEndTimeMs()
-        val anchorMs = if (nowMs in visStart..visEnd) nowMs else visStart + (visEnd - visStart) / 2L
-        val roundedSec = (anchorMs / 60_000L) * 60L
-        val defaultStart = Instant.ofEpochSecond(roundedSec)
-        val defaultEnd = defaultStart.plusSeconds(30 * 60L)
+        openNewEntryInternal(
+            startInstant = Instant.ofEpochSecond(nowMs / 1000L),
+            initialMode = EntryMode.RETROSPECT
+        )
+    }
+
+    fun openNewEntryAtTime(tappedEpochMs: Long) {
+        if (_timelineState.value.spaces.isEmpty()) return
+        val nowMs = clockNowMillis()
+        val nearNow = kotlin.math.abs(tappedEpochMs - nowMs) <= 1000L
+        val effectiveMs = if (nearNow) nowMs else tappedEpochMs
+        val startSec = Math.floorDiv(effectiveMs, 1000L)
+        val nowSec = Math.floorDiv(nowMs, 1000L)
+        val initialMode = if (!nearNow && startSec > nowSec) {
+            EntryMode.PROSPECT
+        } else {
+            EntryMode.RETROSPECT
+        }
+        openNewEntryInternal(
+            startInstant = Instant.ofEpochSecond(startSec),
+            initialMode = initialMode
+        )
+    }
+
+    private fun openNewEntryInternal(
+        startInstant: Instant,
+        initialMode: EntryMode
+    ) {
+        val spaces = _timelineState.value.spaces
+        val lastUsedId = spacePresentationStore.loadLastUsedSpaceId(currentAccountKey())
+        val preselectedSpaceId = when {
+            spaces.size == 1 -> spaces.first().id
+            lastUsedId != null && spaces.any { it.id == lastUsedId } -> lastUsedId
+            else -> null
+        }
+        val defaultEnd = startInstant.plusSeconds(30 * 60L)
+        val baseline = EntryDraftBaseline(
+            selectedSpaceId = preselectedSpaceId,
+            selectedActionId = null,
+            mode = initialMode,
+            labelText = "",
+            valueText = "",
+            startInstant = startInstant,
+            endInstant = defaultEnd,
+            entryMdText = "",
+            metadataText = ""
+        )
 
         val initialForm = EntryFormState(
             editingEntry = null,
@@ -994,14 +1033,18 @@ class DuospectViewModel(
             selectedActionId = null,
             actionQueryText = "",
             actionSuggestionsExpanded = false,
-            mode = EntryMode.RETROSPECT,
+            mode = initialMode,
             labelText = "",
-            valueText = "1",
-            startInstant = defaultStart,
+            valueText = "",
+            startInstant = startInstant,
             endInstant = defaultEnd,
             entryMdText = "",
             metadataText = "",
-            actionsState = ActionsLoadState.Idle
+            actionsState = ActionsLoadState.Idle,
+            currentStep = EntryFormStep.SPACE_ACTION,
+            modeManuallySelected = false,
+            valueManuallyEdited = false,
+            baseline = baseline
         )
         _sheetState.value = EntrySheetState.Form(initialForm)
 
@@ -1027,6 +1070,18 @@ class DuospectViewModel(
         val start = TimelineEngine.parseInstantOrNull(entry.start_time) ?: Instant.now()
         val end = TimelineEngine.parseInstantOrNull(entry.end_time) ?: start
         val metaText = if (entry.metadata.isEmpty()) "" else entry.metadata.toString()
+        val formattedVal = formatNumericValue(entry.value)
+        val baseline = EntryDraftBaseline(
+            selectedSpaceId = entry.space_id,
+            selectedActionId = entry.action_id,
+            mode = entry.mode,
+            labelText = entry.label.orEmpty(),
+            valueText = formattedVal,
+            startInstant = start,
+            endInstant = end,
+            entryMdText = entry.entry_md.orEmpty(),
+            metadataText = metaText
+        )
 
         val form = EntryFormState(
             editingEntry = spaceEntry,
@@ -1036,7 +1091,7 @@ class DuospectViewModel(
             actionSuggestionsExpanded = false,
             mode = entry.mode,
             labelText = entry.label.orEmpty(),
-            valueText = formatNumericValue(entry.value),
+            valueText = formattedVal,
             startInstant = start,
             endInstant = end,
             entryMdText = entry.entry_md.orEmpty(),
@@ -1051,7 +1106,11 @@ class DuospectViewModel(
                         unit = entry.action_unit
                     )
                 )
-            )
+            ),
+            currentStep = EntryFormStep.SPACE_ACTION,
+            modeManuallySelected = true,
+            valueManuallyEdited = false,
+            baseline = baseline
         )
         _sheetState.value = EntrySheetState.Form(form)
     }
@@ -1064,6 +1123,66 @@ class DuospectViewModel(
         _sheetState.value = EntrySheetState.Closed
     }
 
+    fun onFormStepSelected(step: EntryFormStep) {
+        updateForm { it.copy(currentStep = step) }
+    }
+
+    fun onNextFormStep() {
+        updateForm { form ->
+            val nextOrdinal = (form.currentStep.ordinal + 1).coerceAtMost(EntryFormStep.entries.lastIndex)
+            form.copy(currentStep = EntryFormStep.entries[nextOrdinal])
+        }
+    }
+
+    fun onPreviousFormStep() {
+        updateForm { form ->
+            val prevOrdinal = (form.currentStep.ordinal - 1).coerceAtLeast(0)
+            form.copy(currentStep = EntryFormStep.entries[prevOrdinal])
+        }
+    }
+
+    fun onFormModeSelected(mode: EntryMode) {
+        updateForm { form ->
+            if (form.editingEntry != null) return@updateForm form
+            form.copy(mode = mode, modeManuallySelected = true)
+        }
+    }
+
+    fun onFormStartInstantChanged(newStart: Instant) {
+        updateForm { form ->
+            val errs = form.fieldErrors.toMutableMap().apply { remove("time") }
+            val updatedMode = if (form.editingEntry == null && !form.modeManuallySelected) {
+                val nowSec = Math.floorDiv(clockNowMillis(), 1000L)
+                if (newStart.epochSecond > nowSec) EntryMode.PROSPECT else EntryMode.RETROSPECT
+            } else {
+                form.mode
+            }
+            form.copy(
+                startInstant = newStart,
+                mode = updatedMode,
+                fieldErrors = errs
+            )
+        }
+    }
+
+    fun onFormEndInstantChanged(newEnd: Instant) {
+        updateForm { form ->
+            val errs = form.fieldErrors.toMutableMap().apply { remove("time") }
+            form.copy(endInstant = newEnd, fieldErrors = errs)
+        }
+    }
+
+    fun onFormValueChanged(valueText: String) {
+        updateForm { form ->
+            val errs = form.fieldErrors.toMutableMap().apply { remove("value") }
+            form.copy(
+                valueText = valueText,
+                valueManuallyEdited = true,
+                fieldErrors = errs
+            )
+        }
+    }
+
     fun onFormSpaceSelected(spaceId: String) {
         val current = (_sheetState.value as? EntrySheetState.Form)?.form ?: return
         if (current.editingEntry != null || current.isSubmitting) return
@@ -1073,12 +1192,14 @@ class DuospectViewModel(
             remove("space")
             remove("action")
         }
+        val resetValueText = if (!current.valueManuallyEdited) "" else current.valueText
         _sheetState.value = EntrySheetState.Form(
             current.copy(
                 selectedSpaceId = spaceId,
                 selectedActionId = null,
                 actionQueryText = "",
                 actionSuggestionsExpanded = false,
+                valueText = resetValueText,
                 fieldErrors = updatedErrors,
                 submitError = null,
                 actionsState = ActionsLoadState.Loading
@@ -1121,11 +1242,20 @@ class DuospectViewModel(
     fun onActionSuggestionSelected(action: ActionItem) {
         updateForm { form ->
             if (form.editingEntry != null) return@updateForm form
-            val errs = form.fieldErrors.toMutableMap().apply { remove("action") }
+            val errs = form.fieldErrors.toMutableMap().apply {
+                remove("action")
+                if (!form.valueManuallyEdited) remove("value")
+            }
+            val nextValueText = if (!form.valueManuallyEdited) {
+                ActionValueDefaults.defaultValueTextForAction(action)
+            } else {
+                form.valueText
+            }
             form.copy(
                 selectedActionId = action.id,
                 actionQueryText = action.name,
                 actionSuggestionsExpanded = false,
+                valueText = nextValueText,
                 fieldErrors = errs,
                 submitError = null
             )
@@ -1140,6 +1270,7 @@ class DuospectViewModel(
                 selectedActionId = null,
                 actionQueryText = "",
                 actionSuggestionsExpanded = true,
+                valueText = if (!form.valueManuallyEdited) "" else form.valueText,
                 fieldErrors = errs
             )
         }
@@ -1249,8 +1380,10 @@ class DuospectViewModel(
         when (validation) {
             is ValidationResult.Invalid -> {
                 val expandMeta = current.metadataExpanded || validation.errors.containsKey("metadata")
+                val targetStep = earliestInvalidStep(validation.errors)
                 _sheetState.value = EntrySheetState.Form(
                     current.copy(
+                        currentStep = targetStep,
                         fieldErrors = validation.errors,
                         metadataExpanded = expandMeta,
                         submitError = null
@@ -1279,6 +1412,12 @@ class DuospectViewModel(
 
                         when (outcome) {
                             is WriteOutcome.Success -> {
+                                if (existing == null) {
+                                    spacePresentationStore.saveLastUsedSpaceId(
+                                        currentAccountKey(),
+                                        input.spaceId
+                                    )
+                                }
                                 val minInv = minOf(
                                     input.startTime.toEpochMilli(),
                                     existing?.let { TimelineEngine.parseInstantOrNull(it.start_time)?.toEpochMilli() }
@@ -1594,6 +1733,12 @@ class DuospectViewModel(
                                     val errs = returnDraft.fieldErrors.toMutableMap().apply {
                                         remove("space")
                                         remove("action")
+                                        if (!returnDraft.valueManuallyEdited) remove("value")
+                                    }
+                                    val nextValueText = if (!returnDraft.valueManuallyEdited) {
+                                        ActionValueDefaults.defaultValueTextForAction(saved)
+                                    } else {
+                                        returnDraft.valueText
                                     }
                                     _sheetState.value = EntrySheetState.Form(
                                         returnDraft.copy(
@@ -1601,6 +1746,7 @@ class DuospectViewModel(
                                             selectedActionId = saved.id,
                                             actionQueryText = saved.name,
                                             actionSuggestionsExpanded = false,
+                                            valueText = nextValueText,
                                             actionsState = ActionsLoadState.Loaded(updatedList),
                                             fieldErrors = errs,
                                             submitError = null
@@ -2319,6 +2465,15 @@ class DuospectViewModel(
         _actionManagerState.value = ActionManagerState.Closed
         _spaceManagerState.value = SpaceManagerState.Closed
         _timelineState.value = TimelineUiState(zoneId = zoneProvider())
+    }
+
+    private fun earliestInvalidStep(errors: Map<String, String>): EntryFormStep {
+        return when {
+            errors.containsKey("space") || errors.containsKey("action") -> EntryFormStep.SPACE_ACTION
+            errors.containsKey("time") -> EntryFormStep.TIME_MODE
+            errors.containsKey("value") || errors.containsKey("label") -> EntryFormStep.VALUE_LABEL
+            else -> EntryFormStep.NOTES_METADATA
+        }
     }
 
     companion object {

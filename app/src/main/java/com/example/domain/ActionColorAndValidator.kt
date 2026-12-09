@@ -476,3 +476,62 @@ object ActionSuggestionEngine {
         return actions.any { it.name.trim().equals(trimmed, ignoreCase = true) }
     }
 }
+
+object ActionValueDefaults {
+
+    private val COUNT_OR_COMPLETION_UNITS = setOf(
+        "count", "counts",
+        "rep", "reps",
+        "set", "sets",
+        "time", "times",
+        "session", "sessions",
+        "item", "items",
+        "step", "steps",
+        "check", "checks",
+        "done",
+        "x",
+        "completion", "completions",
+        "tick", "ticks",
+        "task", "tasks",
+        "unit", "units"
+    )
+
+    private val METADATA_DEFAULT_KEYS = listOf("default_value", "defaultValue", "default")
+
+    /**
+     * Resolves an appropriate initial Value text for [action]:
+     * - Checks explicit finite numeric metadata defaults (`default_value`, `defaultValue`, `default`) first.
+     * - Returns `"1"` for unitless or count/completion Actions.
+     * - Returns `""` (empty, ready for user entry) for measurement Actions such as km, kcal, min, score,
+     *   so an invented measurement is never recorded silently.
+     */
+    fun defaultValueTextForAction(action: ActionItem?): String {
+        if (action == null) return ""
+
+        val meta = action.metadata
+        if (meta.isNotEmpty()) {
+            for (key in METADATA_DEFAULT_KEYS) {
+                val prim = meta[key] as? JsonPrimitive ?: continue
+                if (prim.isString && prim.content.trim().isEmpty()) continue
+                if (prim.content.equals("true", ignoreCase = true) || prim.content.equals("false", ignoreCase = true)) {
+                    continue
+                }
+                val num = prim.content.trim().toDoubleOrNull()
+                if (num != null && num.isFinite()) {
+                    return if (num % 1.0 == 0.0 && num in -1e12..1e12) {
+                        num.toLong().toString()
+                    } else {
+                        num.toString()
+                    }
+                }
+            }
+        }
+
+        val unitNorm = action.unit?.trim()?.lowercase(Locale.US).orEmpty()
+        return if (unitNorm.isEmpty() || unitNorm in COUNT_OR_COMPLETION_UNITS) {
+            "1"
+        } else {
+            ""
+        }
+    }
+}

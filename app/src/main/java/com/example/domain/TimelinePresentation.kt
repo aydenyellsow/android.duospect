@@ -223,9 +223,9 @@ object SpaceBlockEngine {
 object DailySummaryEngine {
 
     private const val GRADIENT_BUCKETS = 144
-    private const val MODE_FADE_WIDTH = 0.016f
-    private const val POINT_HALF_WIDTH = 0.014f
-    private const val PRIMARY_HALO_WIDTH = 0.036f
+    private const val MODE_FADE_WIDTH = 0.032f
+    private const val POINT_HALF_WIDTH = 0.024f
+    private const val PRIMARY_HALO_WIDTH = 0.056f
     private val NEUTRAL_TINT = Color(0xFFA1A1AA)
 
     private data class NormalizedInterval(
@@ -407,8 +407,8 @@ object DailySummaryEngine {
                     blue = (sumB[b] * invW).coerceIn(0f, 1f),
                     alpha = 1f
                 )
-                val intensity = (maxW[b].coerceIn(0f, 1f) * 0.56f + (1f - exp(-tw * 0.45f)) * 0.24f)
-                    .coerceIn(0f, 0.78f)
+                val intensity = (maxW[b].coerceIn(0f, 1f) * 0.44f + (1f - exp(-tw * 0.42f)) * 0.18f)
+                    .coerceIn(0f, 0.62f)
                 lerp(bg, blended, intensity)
             }
         }

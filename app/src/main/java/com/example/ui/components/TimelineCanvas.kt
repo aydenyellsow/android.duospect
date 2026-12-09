@@ -3,14 +3,11 @@ package com.example.ui.components
 import android.util.LruCache
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.splineBasedDecay
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.calculateCentroid
-import androidx.compose.foundation.gestures.calculatePan
-import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -48,6 +45,7 @@ import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
@@ -65,6 +63,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.EntryMode
@@ -83,8 +82,10 @@ import com.example.domain.UnifiedTimelineLayoutResult
 import com.example.ui.DuospectViewModel
 import com.example.ui.TimelineViewportState
 import com.example.ui.theme.DuospectColors
+import com.example.ui.theme.DuospectMotion
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.PlusJakartaSansFamily
+import com.example.ui.theme.rememberReducedMotionEnabled
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -260,14 +261,19 @@ fun TimelineCanvas(
     onEntryClick: (SpaceEntry) -> Unit,
     onSpaceBlockClick: (SpaceBlock) -> Unit,
     onAmbiguousCandidatesClick: (candidates: List<TimelineRecord>) -> Unit,
+    onEmptyTimeClick: ((Long) -> Unit)? = null,
     onAccessibleZoom: (Double) -> Unit,
     onAccessibleScrollFraction: (Double) -> Unit,
     onJumpToNow: () -> Unit,
     backdropState: TimelineBackdropState? = null,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val density = LocalDensity.current
     val viewConfig = LocalViewConfiguration.current
+    val androidViewConfig = remember(context) { android.view.ViewConfiguration.get(context) }
+    val flingDecay = remember(density) { splineBasedDecay<Float>(density) }
+    val reducedMotion = rememberReducedMotionEnabled()
     val textMeasurer = rememberTextMeasurer(cacheSize = 2048)
     val coroutineScope = rememberCoroutineScope()
 
@@ -317,6 +323,7 @@ fun TimelineCanvas(
     val latestCanvasWidthPx by rememberUpdatedState(canvasWidthPx)
     val latestCanvasHeightPx by rememberUpdatedState(canvasHeightPx)
     val latestViewportHeightDp by rememberUpdatedState(canvasHeightPx / density.density)
+    val latestOnEmptyTimeClick by rememberUpdatedState(onEmptyTimeClick)
 
     val latestViewportInitialized by rememberUpdatedState(viewportState.hasInitializedViewport)
     val latestVmTopMs by rememberUpdatedState(viewportState.topTimeMs)
@@ -338,7 +345,8 @@ fun TimelineCanvas(
         try {
             val curPxPerMs = (localDpPerSecond * density.density) / 1000.0
             val heightPx = latestCanvasHeightPx
-            if (curPxPerMs > 0.0 && heightPx > 0f) {
+            val jumpDurationMs = DuospectMotion.effectiveDurationMs(300, reducedMotion)
+            if (curPxPerMs > 0.0 && heightPx > 0f && jumpDurationMs > 0) {
                 val targetTop = target.targetTopMs
                 val deltaMs = targetTop - localTopTimeMs
                 val deltaPx = abs(deltaMs.toDouble() * curPxPerMs)
@@ -353,7 +361,7 @@ fun TimelineCanvas(
                     val anim = Animatable(0f)
                     anim.animateTo(
                         targetValue = 1f,
-                        animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing)
+                        animationSpec = tween(durationMillis = jumpDurationMs, easing = FastOutSlowInEasing)
                     ) {
                         if (!isProgrammaticJump || isGestureActive) {
                             throw CancellationException("Smooth jump interrupted by user touch")
@@ -598,11 +606,18 @@ fun TimelineCanvas(
                     var totalMoved = 0f
                     var multiTouchSeen = false
                     var lastTapPosition = down.position
+                    var activeSinglePointerId: PointerId? = down.id
+                    var postPinchSingleMoved = false
+                    var lastSingleMoveTimeMs = down.uptimeMillis
+                    var liftUptimeMs = down.uptimeMillis
 
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Main)
                         val pressedChanges = event.changes.filter { it.pressed }
                         if (pressedChanges.isEmpty()) {
+                            liftUptimeMs = event.changes.firstOrNull { it.id == activeSinglePointerId }?.uptimeMillis
+                                ?: event.changes.maxOfOrNull { it.uptimeMillis }
+                                ?: liftUptimeMs
                             break
                         }
 
@@ -610,6 +625,20 @@ fun TimelineCanvas(
                             multiTouchSeen = true
                             isPinching = true
                             hasDraggedOrFlung = true
+                            activeSinglePointerId = null
+                            postPinchSingleMoved = false
+                        } else {
+                            isPinching = false
+                            val single = pressedChanges.first()
+                            if (activeSinglePointerId != single.id) {
+                                // Clean 2->1 finger transition: reset velocity tracking so pinch centroid shifts
+                                // never inject fake release velocity.
+                                velocityTracker.resetTracking()
+                                activeSinglePointerId = single.id
+                                lastSingleMoveTimeMs = single.uptimeMillis
+                            }
+                            velocityTracker.addPosition(single.uptimeMillis, single.position)
+                            lastTapPosition = single.position
                         }
 
                         // Compute pan and zoom strictly from pointers that were pressed in BOTH
@@ -662,13 +691,14 @@ fun TimelineCanvas(
                             }
                         }
 
-                        if (pressedChanges.size == 1 && !multiTouchSeen) {
-                            val single = pressedChanges.first()
-                            velocityTracker.addPosition(single.uptimeMillis, single.position)
-                            lastTapPosition = single.position
+                        val moveDist = sqrt(commonDx * commonDx + commonDy * commonDy)
+                        totalMoved += moveDist
+                        if (pressedChanges.size == 1 && moveDist > 1.0f) {
+                            lastSingleMoveTimeMs = pressedChanges.first().uptimeMillis
+                            if (multiTouchSeen) {
+                                postPinchSingleMoved = true
+                            }
                         }
-
-                        totalMoved += sqrt(commonDx * commonDx + commonDy * commonDy)
 
                         val hasSignificantMove = multiTouchSeen || totalMoved > viewConfig.touchSlop
                         if (hasSignificantMove && commonChanges.isNotEmpty()) {
@@ -705,7 +735,12 @@ fun TimelineCanvas(
 
                     isPinching = false
 
-                    if (!wasFlinging && !multiTouchSeen && totalMoved <= viewConfig.touchSlop) {
+                    val canTap = !wasFlinging && !multiTouchSeen && totalMoved <= viewConfig.touchSlop
+                    val canFling = (!multiTouchSeen && totalMoved > viewConfig.touchSlop) ||
+                        (multiTouchSeen && postPinchSingleMoved)
+                    val pausedBeforeRelease = (liftUptimeMs - lastSingleMoveTimeMs) >= 70L
+
+                    if (canTap) {
                         isGestureActive = false
                         hasDraggedOrFlung = false
                         val curPxPerMs = (localDpPerSecond * density.density) / 1000.0
@@ -756,20 +791,30 @@ fun TimelineCanvas(
                                 }
                             }
 
-                            null -> Unit
+                            null -> {
+                                if (curPxPerMs > 0.0) {
+                                    val tappedMs = TimelineCoordinateMath.yToTimeMs(
+                                        yPx = lastTapPosition.y,
+                                        topTimeMs = localTopTimeMs,
+                                        pxPerMs = curPxPerMs
+                                    )
+                                    latestOnEmptyTimeClick?.invoke(tappedMs)
+                                }
+                            }
                         }
-                    } else if (!multiTouchSeen && totalMoved > viewConfig.touchSlop) {
-                        val velY = velocityTracker.calculateVelocity().y
-                        if (abs(velY) > 120f) {
+                    } else if (canFling && !pausedBeforeRelease) {
+                        val maxFlingVel = androidViewConfig.scaledMaximumFlingVelocity.toFloat().coerceAtLeast(4000f)
+                        val minFlingVel = androidViewConfig.scaledMinimumFlingVelocity.toFloat().coerceAtLeast(120f)
+                        val velY = velocityTracker.calculateVelocity(Velocity(maxFlingVel, maxFlingVel)).y
+                        if (abs(velY) > minFlingVel) {
                             val myToken = ++flingToken
                             isFlinging = true
                             hasDraggedOrFlung = true
                             val launched = coroutineScope.launch {
                                 try {
-                                    val decay = exponentialDecay<Float>(frictionMultiplier = 2.4f)
                                     val animY = Animatable(0f)
                                     var lastAnimY = 0f
-                                    animY.animateDecay(velY, decay) {
+                                    animY.animateDecay(velY, flingDecay) {
                                         if (flingToken != myToken) return@animateDecay
                                         val dy = value - lastAnimY
                                         lastAnimY = value

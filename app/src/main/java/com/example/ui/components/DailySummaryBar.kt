@@ -15,15 +15,27 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.domain.DailySummaryEngine
 import com.example.domain.DailySummaryState
 import com.example.ui.theme.DuospectColors
 
+object DuospectHeaderTokens {
+    val DefaultHeight: Dp = 72.dp
+    val ShortScreenHeight: Dp = 48.dp
+    val ShortScreenBreakpoint: Dp = 640.dp
+
+    fun resolveHeaderHeight(availableHeight: Dp): Dp {
+        return if (availableHeight < ShortScreenBreakpoint) ShortScreenHeight else DefaultHeight
+    }
+}
+
 @Composable
 fun DailySummaryBar(
     summary: DailySummaryState,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    headerHeight: Dp = DuospectHeaderTokens.DefaultHeight
 ) {
     val stopsArray = remember(summary.gradientStops) {
         if (summary.gradientStops.size >= 2) {
@@ -37,9 +49,10 @@ fun DailySummaryBar(
     }
     val verticalFadeBrush = remember {
         Brush.verticalGradient(
-            0f to DuospectColors.Background.copy(alpha = 0.25f),
-            0.35f to Color.Transparent,
-            0.72f to Color.Transparent,
+            0f to DuospectColors.Background.copy(alpha = 0.28f),
+            0.22f to Color.Transparent,
+            0.48f to Color.Transparent,
+            0.82f to DuospectColors.Background.copy(alpha = 0.72f),
             1f to DuospectColors.Background
         )
     }
@@ -65,8 +78,7 @@ fun DailySummaryBar(
         modifier = modifier
             .fillMaxWidth()
             .background(DuospectColors.Background)
-            .padding(top = 12.dp, bottom = 10.dp)
-            .height(28.dp)
+            .height(headerHeight)
             .semantics(mergeDescendants = true) {
                 contentDescription = talkBackSummary
             }

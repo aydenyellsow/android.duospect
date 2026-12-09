@@ -30,4 +30,10 @@
     <string name="metadata">Metadata</string>
     <string name="copy">Copy</string>
     <string name="copied">Copied</string>
+    <string name="notes">Notes</string>
+    <string name="create_entry">Create entry</string>
+    <string name="discard_draft_title">Discard draft?</string>
+    <string name="discard_draft_body">Your unsaved entry changes will be lost.</string>
+    <string name="discard">Discard</string>
+    <string name="keep_editing">Keep editing</string>
 </resources>

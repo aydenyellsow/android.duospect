@@ -1,6 +1,8 @@
 {
-  "name": "Duospect",
-  "description": "Native Android client for Duospect shared spaces and prospect/retrospect timeline tracking.",
+  "name": "duospect.android",
+  "description": " The actual android app for duospect. The latest version with the newest design choices and icons.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

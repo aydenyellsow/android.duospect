@@ -1,7 +1,14 @@
 package com.example.ui.components
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -42,16 +49,17 @@ import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -59,6 +67,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -81,6 +90,8 @@ import com.example.ui.ActionManagerState
 import com.example.ui.ActionManagerSubScreen
 import com.example.ui.ActionsLoadState
 import com.example.ui.theme.DuospectColors
+import com.example.ui.theme.DuospectMotion
+import com.example.ui.theme.rememberReducedMotionEnabled
 import java.util.Locale
 
 @Composable
@@ -187,32 +198,58 @@ fun ActionManagerOverlay(
 
             HorizontalDivider(color = DuospectColors.Hairline)
 
-            when (sub) {
-                is ActionManagerSubScreen.List -> ActionManagerListContent(
-                    state = state,
-                    spaces = spaces,
-                    onSelectSpace = onSelectSpace,
-                    onRetryLoad = onRetryLoad,
-                    onSearchChanged = onSearchChanged,
-                    onOpenDetail = onOpenDetail,
-                    onOpenCreate = { onOpenCreate(state.selectedSpaceId) },
-                    onOpenSpaceManager = onOpenSpaceManager
-                )
+            val reducedMotion = rememberReducedMotionEnabled()
+            val durationMs = DuospectMotion.effectiveDurationMs(DuospectMotion.OVERLAY_DURATION_MS, reducedMotion)
+            AnimatedContent(
+                targetState = sub,
+                contentKey = { target ->
+                    when (target) {
+                        is ActionManagerSubScreen.List -> "list"
+                        is ActionManagerSubScreen.Detail -> "detail_${target.action.id}"
+                        is ActionManagerSubScreen.Form -> "form_${target.form.editingAction?.id ?: "new"}"
+                    }
+                },
+                transitionSpec = {
+                    val forward = targetState !is ActionManagerSubScreen.List
+                    (fadeIn(tween(durationMs, easing = DuospectMotion.StandardEasing)) +
+                        slideInHorizontally(tween(durationMs, easing = DuospectMotion.StandardEasing)) { w ->
+                            if (forward) w / 8 else -w / 8
+                        }) togetherWith
+                        (fadeOut(tween(durationMs, easing = DuospectMotion.StandardEasing)) +
+                            slideOutHorizontally(tween(durationMs, easing = DuospectMotion.StandardEasing)) { w ->
+                                if (forward) -w / 8 else w / 8
+                            })
+                },
+                label = "action_manager_subscreen"
+            ) { targetSub ->
+                when (targetSub) {
+                    is ActionManagerSubScreen.List -> ActionManagerListContent(
+                        state = state,
+                        spaces = spaces,
+                        onSelectSpace = onSelectSpace,
+                        onRetryLoad = onRetryLoad,
+                        onSearchChanged = onSearchChanged,
+                        onOpenDetail = onOpenDetail,
+                        onOpenCreate = { onOpenCreate(state.selectedSpaceId) },
+                        onOpenSpaceManager = onOpenSpaceManager
+                    )
 
-                is ActionManagerSubScreen.Detail -> ActionDetailContent(
-                    detail = sub,
-                    spaceName = spaces.firstOrNull { it.id == sub.action.space_id }?.name ?: sub.action.space_id,
-                    onEdit = { onOpenEdit(sub.action) },
-                    onDeleteConfirmed = { onDeleteConfirmed(sub.action.id) }
-                )
+                    is ActionManagerSubScreen.Detail -> ActionDetailContent(
+                        detail = targetSub,
+                        spaceName = spaces.firstOrNull { it.id == targetSub.action.space_id }?.name
+                            ?: targetSub.action.space_id,
+                        onEdit = { onOpenEdit(targetSub.action) },
+                        onDeleteConfirmed = { onDeleteConfirmed(targetSub.action.id) }
+                    )
 
-                is ActionManagerSubScreen.Form -> ActionFormContent(
-                    form = sub.form,
-                    spaces = spaces,
-                    onUpdateForm = onUpdateForm,
-                    onSubmit = onSubmitForm,
-                    onCancel = onBackToList
-                )
+                    is ActionManagerSubScreen.Form -> ActionFormContent(
+                        form = targetSub.form,
+                        spaces = spaces,
+                        onUpdateForm = onUpdateForm,
+                        onSubmit = onSubmitForm,
+                        onCancel = onBackToList
+                    )
+                }
             }
         }
     }
@@ -509,6 +546,7 @@ private fun ActionManagerListContent(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ActionDetailContent(
     detail: ActionManagerSubScreen.Detail,
@@ -674,34 +712,69 @@ private fun ActionDetailContent(
     }
 
     if (showDeleteConfirm) {
-        AlertDialog(
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
             onDismissRequest = { showDeleteConfirm = false },
-            containerColor = DuospectColors.SurfaceElevated,
-            titleContentColor = DuospectColors.TextPrimary,
-            textContentColor = DuospectColors.TextSecondary,
-            title = { Text("Delete action?") },
-            text = {
+            sheetState = sheetState,
+            containerColor = DuospectColors.Surface,
+            contentColor = DuospectColors.TextPrimary
+        ) {
+            BackHandler(enabled = true) { showDeleteConfirm = false }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                    .testTag("delete_action_confirm_sheet"),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
                 Text(
-                    "Delete \"${action.name}\"? Actions with linked entries cannot be deleted."
+                    text = "Delete action?",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = DuospectColors.TextPrimary
                 )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showDeleteConfirm = false
-                        onDeleteConfirmed()
-                    },
-                    modifier = Modifier.testTag("confirm_delete_action_button")
+                Text(
+                    text = "Delete \"${action.name}\"? Actions with linked entries cannot be deleted.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = DuospectColors.TextSecondary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Delete", color = DuospectColors.ErrorText)
+                    OutlinedButton(
+                        onClick = { showDeleteConfirm = false },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, DuospectColors.BorderMuted),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = DuospectColors.TextPrimary)
+                    ) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = {
+                            showDeleteConfirm = false
+                            onDeleteConfirmed()
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("confirm_delete_action_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DuospectColors.ErrorSurface,
+                            contentColor = DuospectColors.ErrorText
+                        ),
+                        border = BorderStroke(1.dp, DuospectColors.ErrorBorder)
+                    ) {
+                        Text("Delete")
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteConfirm = false }) {
-                    Text("Cancel", color = DuospectColors.TextPrimary)
-                }
+                Spacer(modifier = Modifier.height(8.dp))
             }
-        )
+        }
     }
 }
 

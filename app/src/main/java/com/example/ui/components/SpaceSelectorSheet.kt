@@ -77,18 +77,11 @@ fun SpaceSelectorSheet(
                 .testTag("space_selector_sheet"),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = stringResource(R.string.spaces),
-                    style = MaterialTheme.typography.titleLarge,
-                    color = DuospectColors.TextPrimary
-                )
-                Text(
-                    text = "Show individual entries (On), continuous blocks (Block), or hide (Off).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = DuospectColors.TextSecondary
-                )
-            }
+            Text(
+                text = stringResource(R.string.spaces),
+                style = MaterialTheme.typography.titleLarge,
+                color = DuospectColors.TextPrimary
+            )
 
             if (spaces.isEmpty()) {
                 Surface(

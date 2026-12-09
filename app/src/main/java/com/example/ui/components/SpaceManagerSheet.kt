@@ -1,10 +1,15 @@
 package com.example.ui.components
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,7 +26,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -36,14 +40,15 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.GroupAdd
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -51,6 +56,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,13 +72,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.model.Space
 import com.example.domain.SpaceColorHelper
-import com.example.domain.SpaceColorSlot
 import com.example.ui.SpaceDialogState
 import com.example.ui.SpaceManagerState
 import com.example.ui.SpaceManagerSubScreen
 import com.example.ui.SpaceMembersLoadState
 import com.example.ui.theme.DuospectColors
+import com.example.ui.theme.DuospectMotion
+import com.example.ui.theme.rememberReducedMotionEnabled
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SpaceManagerOverlay(
     state: SpaceManagerState,
@@ -186,189 +194,213 @@ fun SpaceManagerOverlay(
 
                 HorizontalDivider(color = DuospectColors.Hairline)
 
-                when (sub) {
-                    is SpaceManagerSubScreen.List -> SpaceListContent(
-                        state = state,
-                        spaces = spaces,
-                        onOpenDetail = onOpenDetail,
-                        onOpenCreateDialog = onOpenCreateDialog,
-                        onOpenJoinDialog = onOpenJoinDialog,
-                        onRefreshSpaces = onRefreshSpaces
-                    )
+                val reducedMotion = rememberReducedMotionEnabled()
+                val durationMs = DuospectMotion.effectiveDurationMs(DuospectMotion.OVERLAY_DURATION_MS, reducedMotion)
+                AnimatedContent(
+                    targetState = sub,
+                    contentKey = { target ->
+                        when (target) {
+                            is SpaceManagerSubScreen.List -> "list"
+                            is SpaceManagerSubScreen.Detail -> "detail_${target.space.id}"
+                            is SpaceManagerSubScreen.Edit -> "edit_${target.space.id}"
+                        }
+                    },
+                    transitionSpec = {
+                        val forward = targetState !is SpaceManagerSubScreen.List
+                        (fadeIn(tween(durationMs, easing = DuospectMotion.StandardEasing)) +
+                            slideInHorizontally(tween(durationMs, easing = DuospectMotion.StandardEasing)) { w ->
+                                if (forward) w / 8 else -w / 8
+                            }) togetherWith
+                            (fadeOut(tween(durationMs, easing = DuospectMotion.StandardEasing)) +
+                                slideOutHorizontally(tween(durationMs, easing = DuospectMotion.StandardEasing)) { w ->
+                                    if (forward) -w / 8 else w / 8
+                                })
+                    },
+                    label = "space_manager_subscreen"
+                ) { targetSub ->
+                    when (targetSub) {
+                        is SpaceManagerSubScreen.List -> SpaceListContent(
+                            state = state,
+                            spaces = spaces,
+                            onOpenDetail = onOpenDetail,
+                            onOpenCreateDialog = onOpenCreateDialog,
+                            onOpenJoinDialog = onOpenJoinDialog,
+                            onRefreshSpaces = onRefreshSpaces
+                        )
 
-                    is SpaceManagerSubScreen.Detail -> SpaceDetailContent(
-                        detail = sub,
-                        currentUserId = currentUserId,
-                        onRetryDetail = onRetryDetail,
-                        onEditClick = { onOpenEdit(sub.space) },
-                        onManageActionsClick = { onOpenActionsForSpace(sub.space.id) },
-                        onLeaveSpaceConfirmed = { onLeaveSpaceConfirmed(sub.space.id) }
-                    )
+                        is SpaceManagerSubScreen.Detail -> SpaceDetailContent(
+                            detail = targetSub,
+                            currentUserId = currentUserId,
+                            onRetryDetail = onRetryDetail,
+                            onEditClick = { onOpenEdit(targetSub.space) },
+                            onManageActionsClick = { onOpenActionsForSpace(targetSub.space.id) },
+                            onLeaveSpaceConfirmed = { onLeaveSpaceConfirmed(targetSub.space.id) }
+                        )
 
-                    is SpaceManagerSubScreen.Edit -> SpaceEditContent(
-                        edit = sub,
-                        onUpdateEdit = onUpdateEditForm,
-                        onCancel = onCancelEdit,
-                        onSubmit = onSubmitEdit
-                    )
+                        is SpaceManagerSubScreen.Edit -> SpaceEditContent(
+                            edit = targetSub,
+                            onUpdateEdit = onUpdateEditForm,
+                            onCancel = onCancelEdit,
+                            onSubmit = onSubmitEdit
+                        )
+                    }
                 }
             }
 
             when (val dlg = state.dialog) {
                 SpaceDialogState.None -> Unit
                 is SpaceDialogState.Create -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.65f))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) {
-                                if (!dlg.isSubmitting) onDismissDialog()
-                            }
-                            .imePadding()
-                            .padding(20.dp),
-                        contentAlignment = Alignment.Center
+                    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+                    ModalBottomSheet(
+                        onDismissRequest = { if (!dlg.isSubmitting) onDismissDialog() },
+                        sheetState = sheetState,
+                        containerColor = DuospectColors.Surface,
+                        contentColor = DuospectColors.TextPrimary
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = DuospectColors.SurfaceElevated,
-                            border = BorderStroke(1.dp, DuospectColors.BorderMuted),
+                        BackHandler(enabled = true) { if (!dlg.isSubmitting) onDismissDialog() }
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .widthIn(max = 420.dp)
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null
-                                ) {}
-                                .testTag("create_space_dialog")
+                                .imePadding()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 20.dp, vertical = 12.dp)
+                                .testTag("create_space_dialog"),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Column(
-                                modifier = Modifier.padding(20.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            Text(
+                                text = "Create Space",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = DuospectColors.TextPrimary
+                            )
+                            OutlinedTextField(
+                                value = dlg.nameText,
+                                onValueChange = onUpdateCreateName,
+                                enabled = !dlg.isSubmitting,
+                                label = { Text("Space name") },
+                                placeholder = { Text("e.g. Life, Fitness, Shared") },
+                                singleLine = true,
+                                isError = dlg.error != null,
+                                supportingText = dlg.error?.let { { Text(it) } },
+                                colors = spaceFieldColors(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("create_space_name_input")
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Text(
-                                    text = "Create Space",
-                                    style = MaterialTheme.typography.titleLarge,
-                                    color = DuospectColors.TextPrimary
-                                )
-                                OutlinedTextField(
-                                    value = dlg.nameText,
-                                    onValueChange = onUpdateCreateName,
+                                OutlinedButton(
+                                    onClick = onDismissDialog,
                                     enabled = !dlg.isSubmitting,
-                                    label = { Text("Space name") },
-                                    placeholder = { Text("e.g. Life, Fitness, Shared") },
-                                    singleLine = true,
-                                    isError = dlg.error != null,
-                                    supportingText = dlg.error?.let { { Text(it) } },
-                                    colors = spaceFieldColors(),
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("create_space_name_input")
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
+                                        .weight(1f)
+                                        .height(48.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, DuospectColors.BorderMuted),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = DuospectColors.TextSecondary)
                                 ) {
-                                    TextButton(onClick = onDismissDialog, enabled = !dlg.isSubmitting) {
-                                        Text("Cancel", color = DuospectColors.TextSecondary)
-                                    }
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    TextButton(
-                                        onClick = onSubmitCreateSpace,
-                                        enabled = !dlg.isSubmitting,
-                                        modifier = Modifier.testTag("submit_create_space_button")
-                                    ) {
-                                        if (dlg.isSubmitting) {
-                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                        } else {
-                                            Text("Create", color = DuospectColors.TextPrimary)
-                                        }
+                                    Text("Cancel")
+                                }
+                                Button(
+                                    onClick = onSubmitCreateSpace,
+                                    enabled = !dlg.isSubmitting,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("submit_create_space_button"),
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = DuospectColors.PrimaryFill,
+                                        contentColor = DuospectColors.OnPrimaryFill
+                                    )
+                                ) {
+                                    if (dlg.isSubmitting) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Text("Create")
                                     }
                                 }
                             }
+                            Spacer(modifier = Modifier.height(8.dp))
                         }
                     }
                 }
 
                 is SpaceDialogState.Join -> {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.65f))
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) {
-                                if (!dlg.isSubmitting) onDismissDialog()
-                            }
-                            .imePadding()
-                            .padding(20.dp),
-                        contentAlignment = Alignment.Center
+                    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+                    ModalBottomSheet(
+                        onDismissRequest = { if (!dlg.isSubmitting) onDismissDialog() },
+                        sheetState = sheetState,
+                        containerColor = DuospectColors.Surface,
+                        contentColor = DuospectColors.TextPrimary
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = DuospectColors.SurfaceElevated,
-                            border = BorderStroke(1.dp, DuospectColors.BorderMuted),
+                        BackHandler(enabled = true) { if (!dlg.isSubmitting) onDismissDialog() }
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .widthIn(max = 420.dp)
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null
-                                ) {}
-                                .testTag("join_space_dialog")
+                                .imePadding()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 20.dp, vertical = 12.dp)
+                                .testTag("join_space_dialog"),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Column(
-                                modifier = Modifier.padding(20.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            Text(
+                                text = "Join Space",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = DuospectColors.TextPrimary
+                            )
+                            OutlinedTextField(
+                                value = dlg.inviteCodeText,
+                                onValueChange = onUpdateJoinCode,
+                                enabled = !dlg.isSubmitting,
+                                label = { Text("Invite code") },
+                                placeholder = { Text("8 characters") },
+                                singleLine = true,
+                                isError = dlg.error != null,
+                                supportingText = dlg.error?.let { { Text(it) } },
+                                colors = spaceFieldColors(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("join_space_code_input")
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Text(
-                                    text = "Join Space",
-                                    style = MaterialTheme.typography.titleLarge,
-                                    color = DuospectColors.TextPrimary
-                                )
-                                Text(
-                                    text = "Enter the 8-character invite code shared by a member.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = DuospectColors.TextSecondary
-                                )
-                                OutlinedTextField(
-                                    value = dlg.inviteCodeText,
-                                    onValueChange = onUpdateJoinCode,
+                                OutlinedButton(
+                                    onClick = onDismissDialog,
                                     enabled = !dlg.isSubmitting,
-                                    label = { Text("Invite code") },
-                                    placeholder = { Text("8 characters") },
-                                    singleLine = true,
-                                    isError = dlg.error != null,
-                                    supportingText = dlg.error?.let { { Text(it) } },
-                                    colors = spaceFieldColors(),
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("join_space_code_input")
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
+                                        .weight(1f)
+                                        .height(48.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, DuospectColors.BorderMuted),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = DuospectColors.TextSecondary)
                                 ) {
-                                    TextButton(onClick = onDismissDialog, enabled = !dlg.isSubmitting) {
-                                        Text("Cancel", color = DuospectColors.TextSecondary)
-                                    }
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    TextButton(
-                                        onClick = onSubmitJoinSpace,
-                                        enabled = !dlg.isSubmitting,
-                                        modifier = Modifier.testTag("submit_join_space_button")
-                                    ) {
-                                        if (dlg.isSubmitting) {
-                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                        } else {
-                                            Text("Join", color = DuospectColors.TextPrimary)
-                                        }
+                                    Text("Cancel")
+                                }
+                                Button(
+                                    onClick = onSubmitJoinSpace,
+                                    enabled = !dlg.isSubmitting,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("submit_join_space_button"),
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = DuospectColors.PrimaryFill,
+                                        contentColor = DuospectColors.OnPrimaryFill
+                                    )
+                                ) {
+                                    if (dlg.isSubmitting) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Text("Join")
                                     }
                                 }
                             }
+                            Spacer(modifier = Modifier.height(8.dp))
                         }
                     }
                 }
@@ -543,6 +575,7 @@ private fun SpaceListContent(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SpaceDetailContent(
     detail: SpaceManagerSubScreen.Detail,
@@ -861,34 +894,69 @@ private fun SpaceDetailContent(
     }
 
     if (showLeaveConfirm) {
-        AlertDialog(
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
             onDismissRequest = { showLeaveConfirm = false },
-            containerColor = DuospectColors.SurfaceElevated,
-            titleContentColor = DuospectColors.TextPrimary,
-            textContentColor = DuospectColors.TextSecondary,
-            title = { Text("Leave ${space.name}?") },
-            text = {
+            sheetState = sheetState,
+            containerColor = DuospectColors.Surface,
+            contentColor = DuospectColors.TextPrimary
+        ) {
+            BackHandler(enabled = true) { showLeaveConfirm = false }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                    .testTag("leave_space_confirm_sheet"),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
                 Text(
-                    "You will no longer belong to this space or see its entries on your timeline. Your existing entries remain in the space."
+                    text = "Leave ${space.name}?",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = DuospectColors.TextPrimary
                 )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showLeaveConfirm = false
-                        onLeaveSpaceConfirmed()
-                    },
-                    modifier = Modifier.testTag("confirm_leave_space_button")
+                Text(
+                    text = "You will no longer see entries from ${space.name} on your timeline.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = DuospectColors.TextSecondary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Leave space", color = DuospectColors.ErrorText)
+                    OutlinedButton(
+                        onClick = { showLeaveConfirm = false },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, DuospectColors.BorderMuted),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = DuospectColors.TextPrimary)
+                    ) {
+                        Text("Cancel")
+                    }
+                    Button(
+                        onClick = {
+                            showLeaveConfirm = false
+                            onLeaveSpaceConfirmed()
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("confirm_leave_space_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DuospectColors.ErrorSurface,
+                            contentColor = DuospectColors.ErrorText
+                        ),
+                        border = BorderStroke(1.dp, DuospectColors.ErrorBorder)
+                    ) {
+                        Text("Leave space")
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showLeaveConfirm = false }) {
-                    Text("Cancel", color = DuospectColors.TextPrimary)
-                }
+                Spacer(modifier = Modifier.height(8.dp))
             }
-        )
+        }
     }
 }
 
