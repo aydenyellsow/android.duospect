@@ -1,5 +1,7 @@
 package com.example.ui
 
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
@@ -13,9 +15,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -44,8 +49,12 @@ import com.example.data.repo.DuospectRepository
 import com.example.domain.DailyGradientStop
 import com.example.domain.DailySummaryEngine
 import com.example.domain.DailySummaryState
+import com.example.domain.SpaceColorPalette
 import com.example.domain.SpaceDisplayMode
+import com.example.domain.TimelineCoordinateMath
+import com.example.domain.TimelineEngine
 import com.example.domain.TimelineTraceCounters
+import com.example.ui.components.DuospectHeaderTokens
 import com.example.ui.components.EntryBottomSheets
 import com.example.ui.components.SearchEntriesSheet
 import com.example.ui.components.TimelineHeaderScrollState
@@ -53,6 +62,8 @@ import com.example.ui.components.resolveScrollMorphedStops
 import com.example.ui.screens.TimelineScreen
 import com.example.ui.theme.DuospectColors
 import com.example.ui.theme.DuospectTheme
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -474,22 +485,36 @@ class DuospectFeaturesRobolectricTest {
         composeRule.waitForIdle()
 
         val density = hostView!!.resources.displayMetrics.density
+        val barBounds = composeRule.onNodeWithTag("bottom_controls_bar").fetchSemanticsNode().boundsInRoot
         val searchBounds = composeRule.onNodeWithTag("search_entries_button").fetchSemanticsNode().boundsInRoot
         val profileBounds = composeRule.onNodeWithTag("account_button").fetchSemanticsNode().boundsInRoot
         val spacesBounds = composeRule.onNodeWithTag("spaces_selector_button").fetchSemanticsNode().boundsInRoot
         val newBounds = composeRule.onNodeWithTag("new_entry_button").fetchSemanticsNode().boundsInRoot
 
-        // Distinct non-overlapping >= 48dp touch targets at 360dp
-        composeRule.onNodeWithText("Search entries").assertIsDisplayed()
+        // Full-width "Search entries" text pill is gone; Search is now a compact 52dp circular button inline
+        composeRule.onNodeWithText("Search entries").assertDoesNotExist()
+        composeRule.onNodeWithText("Spaces").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Search entries").assertIsDisplayed()
         assertTrue(searchBounds.height >= 48f * density - 1f)
-        assertTrue(profileBounds.height >= 48f * density - 1f)
-        assertTrue(spacesBounds.height >= 48f * density - 1f)
-        assertTrue(newBounds.height >= 48f * density - 1f)
-        assertTrue(searchBounds.bottom <= profileBounds.top)
+        assertEquals(searchBounds.width, searchBounds.height, 1f)
+        assertEquals(profileBounds.height, searchBounds.height, 1f)
+        assertEquals(spacesBounds.height, searchBounds.height, 1f)
+        assertEquals(newBounds.height, searchBounds.height, 1f)
+        assertTrue(abs(searchBounds.center.y - profileBounds.center.y) <= 2f)
         assertTrue(profileBounds.right < spacesBounds.left)
-        assertTrue(spacesBounds.right < newBounds.left)
+        assertTrue(spacesBounds.right < searchBounds.left)
+        assertTrue(searchBounds.right < newBounds.left)
 
-        // Tapping search field opens drawer with input focused and 7-day range centered on viewed date (Dec 4..Dec 10)
+        // Back to now floats cleanly above the single-row controls without touching them
+        vm.jumpToDate(LocalDate.of(2026, 12, 4))
+        composeRule.waitUntil(3000) { !vm.timelineState.value.isLoading }
+        composeRule.waitForIdle()
+        val backBounds = composeRule.onNodeWithTag("back_to_now_button").fetchSemanticsNode().boundsInRoot
+        assertTrue("Back to now should clear bottom controls (${backBounds.bottom} <= ${barBounds.top})", backBounds.bottom <= barBounds.top + 1f)
+        vm.jumpToDate(LocalDate.of(2026, 12, 7))
+        composeRule.waitForIdle()
+
+        // Tapping compact search button opens drawer with input focused and 7-day range centered on viewed date (Dec 4..Dec 10)
         composeRule.onNodeWithTag("search_entries_button").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("search_entries_sheet").assertIsDisplayed()
@@ -803,5 +828,118 @@ class DuospectFeaturesRobolectricTest {
         composeRule.waitForIdle()
         assertEquals(LocalDate.of(2026, 11, 27), vm.timelineState.value.activeDate)
         assertTrue(capturedHeaderState!!.lastRenderedStops.all { it.color == DuospectColors.Background })
+    }
+
+    @Test
+    @Config(sdk = [35], qualifiers = "w360dp-h760dp-420dpi")
+    fun `polish Req 2 and 3 shape of empty vs busy vs sleep day, visual overlap alignment, crisp date pill, and gesture pass-through`() {
+        val date = LocalDate.of(2026, 12, 7)
+        val utc = ZoneOffset.UTC
+        val spaceColorMap = mapOf(
+            "s-sleep" to SpaceColorPalette(primaryHex = "#9D6BFF", prospectHex = "#7E57C2", retrospectHex = "#B388FF"),
+            "s-work" to SpaceColorPalette(primaryHex = "#2DD4BF", prospectHex = "#38BDF8", retrospectHex = "#14B8A6")
+        )
+
+        // 1. Empty day stays at near-black Background across all stops
+        val emptySummary = DailySummaryEngine.compute(
+            date = date,
+            zoneId = utc,
+            records = emptyList(),
+            spaceModes = mapOf("s-sleep" to SpaceDisplayMode.ON, "s-work" to SpaceDisplayMode.ON),
+            isLoading = false,
+            spaceColorsById = spaceColorMap
+        )
+        assertTrue(emptySummary.gradientStops.all { it.color == DuospectColors.Background })
+
+        // 2. Two side-by-side 8h Sleep entries + busy afternoon Work cluster -> localized peaks + quiet afternoon gap back to Background
+        val sleepAndWorkEntries = mutableListOf(
+            EntryItem("sleep-1", "s-sleep", "a-slp", "u1", EntryMode.RETROSPECT, "Sleep A", 8.0, "2026-12-07T00:00:00Z", "2026-12-07T08:00:00Z", action_name = "Sleep"),
+            EntryItem("sleep-2", "s-sleep", "a-slp", "u1", EntryMode.PROSPECT, "Sleep B", 8.0, "2026-12-07T00:00:00Z", "2026-12-07T08:00:00Z", action_name = "Sleep"),
+            EntryItem("work-1", "s-work", "a-wrk", "u1", EntryMode.RETROSPECT, "Deep Focus", 1.0, "2026-12-07T15:00:00Z", "2026-12-07T16:30:00Z", action_name = "Work"),
+            EntryItem("work-2", "s-work", "a-wrk", "u1", EntryMode.PROSPECT, "Pair Review", 1.0, "2026-12-07T15:15:00Z", "2026-12-07T16:00:00Z", action_name = "Work")
+        )
+        val records = TimelineEngine.toTimelineRecords(
+            sleepAndWorkEntries.map { com.example.data.model.SpaceEntry(it, if (it.space_id == "s-sleep") "Rest" else "Work") }
+        )
+        val busySummary = DailySummaryEngine.compute(
+            date = date,
+            zoneId = utc,
+            records = records,
+            spaceModes = mapOf("s-sleep" to SpaceDisplayMode.ON, "s-work" to SpaceDisplayMode.ON),
+            isLoading = false,
+            spaceColorsById = spaceColorMap
+        )
+        val sleepPeak = DailySummaryEngine.evaluateGradientColorAt(busySummary.gradientStops, 4f / 24f)
+        val quietNoon = DailySummaryEngine.evaluateGradientColorAt(busySummary.gradientStops, 11.5f / 24f)
+        val workPeak = DailySummaryEngine.evaluateGradientColorAt(busySummary.gradientStops, 15.5f / 24f)
+        val quietNight = DailySummaryEngine.evaluateGradientColorAt(busySummary.gradientStops, 22f / 24f)
+        assertTrue("Sleep peak should be lit", sleepPeak != DuospectColors.Background)
+        assertTrue("Busy work cluster should be lit", workPeak != DuospectColors.Background)
+        assertEquals("Quiet noon hours should fall back to near-black background", DuospectColors.Background, quietNoon)
+        assertEquals("Quiet late evening hours should fall back to near-black background", DuospectColors.Background, quietNight)
+
+        // 3. Mount narrow phone UI with side-by-side Sleep cards scrolled partially into the 14dp overlap zone:
+        // Verify overlap geometry, crisp date pill, 1:1 card tap alignment, and scroll gesture pass-through through overlap!
+        val api = FeatureFakeApi(
+            spaces = mutableListOf(
+                Space("s-sleep", "Rest", metadata = buildJsonObject { put("color", JsonPrimitive("#9D6BFF")) }),
+                Space("s-work", "Work", metadata = buildJsonObject { put("color", JsonPrimitive("#2DD4BF")) })
+            ),
+            actionsBySpace = mutableMapOf(
+                "s-sleep" to mutableListOf(ActionItem("a-slp", "s-sleep", "Sleep")),
+                "s-work" to mutableListOf(ActionItem("a-wrk", "s-work", "Work"))
+            ),
+            entriesBySpace = mutableMapOf(
+                "s-sleep" to sleepAndWorkEntries.subList(0, 2).toMutableList(),
+                "s-work" to sleepAndWorkEntries.subList(2, 4).toMutableList()
+            )
+        )
+        val vm = buildVm(api, nowIso = "2026-12-07T04:00:00Z")
+        var hostView: View? = null
+        mountFullApp(vm, Instant.parse("2026-12-07T04:00:00Z").toEpochMilli(), widthDp = 360, heightDp = 760) {
+            hostView = it
+        }
+        composeRule.waitUntil(3000) { !vm.timelineState.value.isLoading && vm.timelineState.value.records.size == 4 }
+        composeRule.waitForIdle()
+
+        // Scroll viewport so Sleep cards (00:00..08:00) extend upward across the top 14dp overlap under DailySummaryBar
+        vm.jumpToTimeMs(Instant.parse("2026-12-07T02:00:00Z").toEpochMilli())
+        composeRule.waitForIdle()
+
+        val density = hostView!!.resources.displayMetrics.density
+        val headerBounds = composeRule.onNodeWithTag("daily_summary_bar").fetchSemanticsNode().boundsInRoot
+        val canvasBounds = composeRule.onNodeWithTag("timeline_canvas").fetchSemanticsNode().boundsInRoot
+        val datePillBounds = composeRule.onNodeWithTag("selected_date_label").fetchSemanticsNode().boundsInRoot
+
+        // 14dp overlap between DailySummaryBar bottom and TimelineCanvas top, date pill stays crisp below headerBottom
+        val overlapDp = (headerBounds.bottom - canvasBounds.top) / density
+        assertEquals(DuospectHeaderTokens.FadeOverlap.value, overlapDp, 1.5f)
+        assertTrue("Date pill must stay crisp below header fade (${datePillBounds.top} >= ${headerBounds.bottom})", datePillBounds.top >= headerBounds.bottom - 1f)
+
+        // Gesture pass-through: start drag inside the overlapping band [canvasBounds.top .. headerBounds.bottom] -> scrolls timeline!
+        val topBeforeDrag = vm.viewportState.value.topTimeMs
+        val root = hostView!!
+        val dragX = canvasBounds.left + canvasBounds.width * 0.45f
+        val overlapY = (canvasBounds.top + headerBounds.bottom) / 2f
+        val t0 = SystemClock.uptimeMillis()
+        composeRule.runOnUiThread {
+            root.dispatchTouchEvent(MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, dragX, overlapY, 0))
+            root.dispatchTouchEvent(MotionEvent.obtain(t0, t0 + 16L, MotionEvent.ACTION_MOVE, dragX, overlapY - 40f, 0))
+            root.dispatchTouchEvent(MotionEvent.obtain(t0, t0 + 32L, MotionEvent.ACTION_MOVE, dragX, overlapY - 80f, 0))
+            root.dispatchTouchEvent(MotionEvent.obtain(t0, t0 + 130L, MotionEvent.ACTION_UP, dragX, overlapY - 80f, 0))
+        }
+        composeRule.waitForIdle()
+        assertTrue("Drag starting inside header overlap band must scroll timeline", vm.viewportState.value.topTimeMs != topBeforeDrag)
+
+        // Tapping a visible Sleep card just below headerBottom hits that exact card without any time shift
+        val tapX = canvasBounds.left + (54f * density) + ((canvasBounds.width - 54f * density) * 0.25f)
+        val tapY = headerBounds.bottom + 24f * density
+        val tTap = SystemClock.uptimeMillis()
+        composeRule.runOnUiThread {
+            root.dispatchTouchEvent(MotionEvent.obtain(tTap, tTap, MotionEvent.ACTION_DOWN, tapX, tapY, 0))
+            root.dispatchTouchEvent(MotionEvent.obtain(tTap, tTap + 20L, MotionEvent.ACTION_UP, tapX, tapY, 0))
+        }
+        composeRule.waitForIdle()
+        assertTrue("Tapping visible Sleep card must open its details (was ${vm.sheetState.value})", vm.sheetState.value is EntrySheetState.Detail)
     }
 }

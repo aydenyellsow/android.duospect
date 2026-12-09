@@ -810,20 +810,26 @@ class DuospectRevisionRobolectricTest {
         val densityPx = hostView!!.resources.displayMetrics.density
         assertTrue(dateBounds.height >= 48f * densityPx - 1f)
 
-        // 3. Three floating controls have equal height (52dp), wider centered Spaces pill with visible text, Profile & New entry circular
+        // 3. Four single-row floating controls have equal height (52dp), wider centered Spaces pill with visible text, Profile, Search & New entry circular
         val barBounds = composeRule.onNodeWithTag("bottom_controls_bar").fetchSemanticsNode().boundsInRoot
         val profileBounds = composeRule.onNodeWithTag("account_button").fetchSemanticsNode().boundsInRoot
         val spacesBounds = composeRule.onNodeWithTag("spaces_selector_button").fetchSemanticsNode().boundsInRoot
+        val searchBounds = composeRule.onNodeWithTag("search_entries_button").fetchSemanticsNode().boundsInRoot
         val newBounds = composeRule.onNodeWithTag("new_entry_button").fetchSemanticsNode().boundsInRoot
         assertEquals(profileBounds.width, profileBounds.height, 1f)
+        assertEquals(searchBounds.width, searchBounds.height, 1f)
         assertEquals(newBounds.width, newBounds.height, 1f)
+        assertEquals(profileBounds.width, searchBounds.width, 1f)
         assertEquals(profileBounds.width, newBounds.width, 1f)
         assertEquals(profileBounds.height, spacesBounds.height, 1f)
         assertEquals(spacesBounds.height, newBounds.height, 1f)
         assertTrue("Spaces pill should be wider than circular Profile button", spacesBounds.width > profileBounds.width + 10f)
         composeRule.onNodeWithTag("spaces_selector_button").assertTextContains("Spaces")
+        composeRule.onNodeWithContentDescription("Search entries").assertIsDisplayed()
         assertTrue(profileBounds.height >= 48f * densityPx - 1f)
         assertTrue(abs(spacesBounds.center.x - barBounds.center.x) <= 2f)
+        assertTrue(spacesBounds.right < searchBounds.left)
+        assertTrue(searchBounds.right < newBounds.left)
 
         // Touch in the gap between Profile and Spaces via root view reaches the timeline_canvas underneath!
         val gapX = (profileBounds.right + spacesBounds.left) / 2f
@@ -954,7 +960,9 @@ class DuospectRevisionRobolectricTest {
         val headerBounds = composeRule.onNodeWithTag("daily_summary_bar").fetchSemanticsNode().boundsInRoot
         val canvasBounds = composeRule.onNodeWithTag("timeline_canvas").fetchSemanticsNode().boundsInRoot
         assertEquals(DuospectHeaderTokens.DefaultHeight.value * densityPx, headerBounds.height, 2f)
-        assertEquals(headerBounds.bottom, canvasBounds.top, 2f)
+        val overlapDp = (headerBounds.bottom - canvasBounds.top) / densityPx
+        assertEquals(DuospectHeaderTokens.FadeOverlap.value, overlapDp, 1.5f)
+        assertTrue("Overlap should sit in 12..16dp range (was $overlapDp)", overlapDp in 12f..16f)
         assertTrue(
             "Viewport height should reflect actual post-header timeline area (${canvasBounds.height / densityPx}dp)",
             abs(vmStandard.viewportState.value.viewportHeightDp - (canvasBounds.height / densityPx)) <= 1.5f

@@ -62,12 +62,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.example.R
@@ -96,6 +99,7 @@ import java.time.LocalDate
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.min
 
 private val DATE_BUTTON_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d", Locale.getDefault())
 
@@ -151,203 +155,230 @@ fun TimelineScreen(
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val headerHeight = DuospectHeaderTokens.resolveHeaderHeight(maxHeight)
+            val fadeOverlap = DuospectHeaderTokens.FadeOverlap
             Column(modifier = Modifier.fillMaxSize()) {
                 Spacer(modifier = Modifier.windowInsetsTopHeight(WindowInsets.statusBars))
 
-                // Top area: soft Space-colored continuous field below the status-bar inset
-                DailySummaryBar(
-                    summary = state.dailySummary,
-                    headerHeight = headerHeight,
-                    prevDaySummary = state.prevDaySummary,
-                    nextDaySummary = state.nextDaySummary,
-                    zoneId = state.zoneId,
-                    headerScrollState = headerScrollState
-                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    // Timeline draws fadeOverlap (14.dp) underneath the bottom of DailySummaryBar
+                    // so card fills, borders, and grid lines fade in softly without shifting timestamps.
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = headerHeight - fadeOverlap)
+                            .zIndex(0f)
+                    ) {
+                        when {
+                            state.hasNoSpaces -> {
+                                EmptyStateCard(
+                                    title = stringResource(R.string.no_spaces_title),
+                                    body = stringResource(R.string.no_spaces_body),
+                                    actionLabel = stringResource(R.string.retry),
+                                    onAction = onRefresh,
+                                    primaryActionLabel = stringResource(R.string.create_or_join_space),
+                                    onPrimaryAction = onOpenSpaceManager,
+                                    primaryTestTag = "empty_state_manage_spaces_button",
+                                    testTag = "no_spaces_state"
+                                )
+                            }
 
-            if (!state.noticeMessage.isNullOrBlank()) {
-                StatusBanner(
-                    text = state.noticeMessage,
-                    isWarning = false,
-                    actionLabel = "Dismiss",
-                    onAction = onDismissNotice
-                )
-            }
+                            state.allSpacesHidden -> {
+                                EmptyStateCard(
+                                    title = stringResource(R.string.all_spaces_hidden_title),
+                                    body = stringResource(R.string.all_spaces_hidden_body),
+                                    actionLabel = null,
+                                    onAction = {},
+                                    primaryActionLabel = stringResource(R.string.choose_spaces),
+                                    onPrimaryAction = { showSpaceSelectorSheet = true },
+                                    primaryTestTag = "all_spaces_hidden_reopen_button",
+                                    testTag = "all_spaces_hidden_state"
+                                )
+                            }
 
-            if (state.partialFailures.isNotEmpty()) {
-                val failedNames = state.partialFailures.joinToString(", ") { it.spaceName }
-                StatusBanner(
-                    text = "Incomplete timeline — could not load: $failedNames",
-                    isWarning = true,
-                    actionLabel = stringResource(R.string.retry),
-                    onAction = onRefresh
-                )
-            }
+                            state.errorMessage != null && state.records.isEmpty() -> {
+                                EmptyStateCard(
+                                    title = "Unable to load timeline",
+                                    body = state.errorMessage,
+                                    actionLabel = stringResource(R.string.retry),
+                                    onAction = onRefresh,
+                                    testTag = "timeline_error_state"
+                                )
+                            }
 
-            if (state.errorMessage != null && state.records.isNotEmpty()) {
-                StatusBanner(
-                    text = state.errorMessage,
-                    isWarning = false,
-                    actionLabel = stringResource(R.string.retry),
-                    onAction = onRefresh
-                )
-            }
+                            else -> {
+                                TimelineCanvas(
+                                    viewportState = viewportState,
+                                    displayItems = state.displayItems,
+                                    actionColorsById = state.actionColorsById,
+                                    zoneId = state.zoneId,
+                                    nowMillisProvider = nowMillisProvider,
+                                    onViewportMeasured = onViewportMeasured,
+                                    onVisibleHeaderChanged = { nextDate, nextShowBack ->
+                                        onActiveDateChanged(nextDate)
+                                        showBackToNow = nextShowBack
+                                    },
+                                    onViewportGestureUpdate = onViewportGestureUpdate,
+                                    onEntryClick = onEntryClick,
+                                    onSpaceBlockClick = onSpaceBlockClick,
+                                    onAmbiguousCandidatesClick = onAmbiguousCandidatesClick,
+                                    onEmptyTimeClick = if (hasSpaces) onEmptyTimeClick else null,
+                                    onAccessibleZoom = onZoomByFactor,
+                                    onAccessibleScrollFraction = onScrollByViewportFraction,
+                                    onJumpToNow = onJumpToNow,
+                                    backdropState = backdropState,
+                                    headerScrollState = headerScrollState,
+                                    highlightedItemId = state.highlightedItemId,
+                                    modifier = Modifier.fillMaxSize()
+                                )
 
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            ) {
-                when {
-                    state.hasNoSpaces -> {
-                        EmptyStateCard(
-                            title = stringResource(R.string.no_spaces_title),
-                            body = stringResource(R.string.no_spaces_body),
-                            actionLabel = stringResource(R.string.retry),
-                            onAction = onRefresh,
-                            primaryActionLabel = stringResource(R.string.create_or_join_space),
-                            onPrimaryAction = onOpenSpaceManager,
-                            primaryTestTag = "empty_state_manage_spaces_button",
-                            testTag = "no_spaces_state"
-                        )
-                    }
+                                if (state.isLoading) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier
+                                            .align(Alignment.TopStart)
+                                            .padding(start = 66.dp, top = fadeOverlap + 8.dp)
+                                            .size(16.dp)
+                                            .testTag("timeline_loading"),
+                                        color = DuospectColors.TextSecondary,
+                                        strokeWidth = 2.dp
+                                    )
+                                }
 
-                    state.allSpacesHidden -> {
-                        EmptyStateCard(
-                            title = stringResource(R.string.all_spaces_hidden_title),
-                            body = stringResource(R.string.all_spaces_hidden_body),
-                            actionLabel = null,
-                            onAction = {},
-                            primaryActionLabel = stringResource(R.string.choose_spaces),
-                            onPrimaryAction = { showSpaceSelectorSheet = true },
-                            primaryTestTag = "all_spaces_hidden_reopen_button",
-                            testTag = "all_spaces_hidden_state"
-                        )
-                    }
+                                // Pinned top-right in-timeline compact rounded frosted date pill, crisp below fade
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .zIndex(2f)
+                                        .padding(top = fadeOverlap + 6.dp, end = 12.dp)
+                                ) {
+                                    FrostedPillSurface(
+                                        onClick = { showDatePicker = true },
+                                        backdropState = backdropState,
+                                        useBackdropBlur = useBackdropBlur,
+                                        shape = CircleShape,
+                                        borderColor = DuospectColors.BorderMuted.copy(alpha = 0.85f),
+                                        shadowElevation = 3.dp,
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 48.dp)
+                                            .semantics {
+                                                contentDescription = "Select date, currently $dateLabel"
+                                            }
+                                            .testTag("selected_date_label")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .defaultMinSize(minHeight = 48.dp)
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.CalendarToday,
+                                                contentDescription = null,
+                                                tint = DuospectColors.TextSecondary,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Text(
+                                                text = dateLabel,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = DuospectColors.TextPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
 
-                    state.errorMessage != null && state.records.isEmpty() -> {
-                        EmptyStateCard(
-                            title = "Unable to load timeline",
-                            body = state.errorMessage,
-                            actionLabel = stringResource(R.string.retry),
-                            onAction = onRefresh,
-                            testTag = "timeline_error_state"
-                        )
-                    }
-
-                    else -> {
-                        TimelineCanvas(
-                            viewportState = viewportState,
-                            displayItems = state.displayItems,
-                            actionColorsById = state.actionColorsById,
-                            zoneId = state.zoneId,
-                            nowMillisProvider = nowMillisProvider,
-                            onViewportMeasured = onViewportMeasured,
-                            onVisibleHeaderChanged = { nextDate, nextShowBack ->
-                                onActiveDateChanged(nextDate)
-                                showBackToNow = nextShowBack
-                            },
-                            onViewportGestureUpdate = onViewportGestureUpdate,
-                            onEntryClick = onEntryClick,
-                            onSpaceBlockClick = onSpaceBlockClick,
-                            onAmbiguousCandidatesClick = onAmbiguousCandidatesClick,
-                            onEmptyTimeClick = if (hasSpaces) onEmptyTimeClick else null,
-                            onAccessibleZoom = onZoomByFactor,
-                            onAccessibleScrollFraction = onScrollByViewportFraction,
-                            onJumpToNow = onJumpToNow,
-                            backdropState = backdropState,
-                            headerScrollState = headerScrollState,
-                            highlightedItemId = state.highlightedItemId,
-                            modifier = Modifier.fillMaxSize()
-                        )
-
-                        if (state.isLoading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .padding(start = 66.dp, top = 10.dp)
-                                    .size(16.dp)
-                                    .testTag("timeline_loading"),
-                                color = DuospectColors.TextSecondary,
-                                strokeWidth = 2.dp
-                            )
+                                // Floating slot just above the compact bottom controls row
+                                BackToNowFloatingPill(
+                                    visible = showBackToNow,
+                                    backdropState = backdropState,
+                                    useBackdropBlur = useBackdropBlur,
+                                    onJumpToNow = onJumpToNow,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .navigationBarsPadding()
+                                        .padding(bottom = 76.dp)
+                                        .zIndex(2f)
+                                )
+                            }
                         }
 
-                        // Pinned top-right in-timeline compact rounded frosted date pill
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .zIndex(2f)
-                                .padding(top = 8.dp, end = 12.dp)
+                        if (!state.noticeMessage.isNullOrBlank() ||
+                            state.partialFailures.isNotEmpty() ||
+                            (state.errorMessage != null && state.records.isNotEmpty())
                         ) {
-                            FrostedPillSurface(
-                                onClick = { showDatePicker = true },
-                                backdropState = backdropState,
-                                useBackdropBlur = useBackdropBlur,
-                                shape = CircleShape,
-                                borderColor = DuospectColors.BorderMuted.copy(alpha = 0.85f),
-                                shadowElevation = 3.dp,
+                            Column(
                                 modifier = Modifier
-                                    .defaultMinSize(minHeight = 48.dp)
-                                    .semantics {
-                                        contentDescription = "Select date, currently $dateLabel"
-                                    }
-                                    .testTag("selected_date_label")
+                                    .align(Alignment.TopCenter)
+                                    .fillMaxWidth()
+                                    .padding(top = fadeOverlap + 58.dp)
+                                    .zIndex(2f)
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.CalendarToday,
-                                        contentDescription = null,
-                                        tint = DuospectColors.TextSecondary,
-                                        modifier = Modifier.size(14.dp)
+                                if (!state.noticeMessage.isNullOrBlank()) {
+                                    StatusBanner(
+                                        text = state.noticeMessage,
+                                        isWarning = false,
+                                        actionLabel = "Dismiss",
+                                        onAction = onDismissNotice
                                     )
-                                    Text(
-                                        text = dateLabel,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = DuospectColors.TextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                }
+
+                                if (state.partialFailures.isNotEmpty()) {
+                                    val failedNames = state.partialFailures.joinToString(", ") { it.spaceName }
+                                    StatusBanner(
+                                        text = "Incomplete timeline — could not load: $failedNames",
+                                        isWarning = true,
+                                        actionLabel = stringResource(R.string.retry),
+                                        onAction = onRefresh
+                                    )
+                                }
+
+                                if (state.errorMessage != null && state.records.isNotEmpty()) {
+                                    StatusBanner(
+                                        text = state.errorMessage,
+                                        isWarning = false,
+                                        actionLabel = stringResource(R.string.retry),
+                                        onAction = onRefresh
                                     )
                                 }
                             }
                         }
-
-                        // Floating slot above search + circular bottom controls for animated "Back to now"
-                        BackToNowFloatingPill(
-                            visible = showBackToNow,
-                            backdropState = backdropState,
-                            useBackdropBlur = useBackdropBlur,
-                            onJumpToNow = onJumpToNow,
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .navigationBarsPadding()
-                                .padding(bottom = if (hasSpaces) 132.dp else 76.dp)
-                                .zIndex(2f)
-                        )
                     }
-                }
 
-                // Floating frosted controls over the timeline: Search bar + Profile (left) | Spaces (centered) | New entry (right)
-                FloatingTimelineControls(
-                    showSearchButton = hasSpaces,
-                    showNewEntryButton = hasSpaces,
-                    backdropState = backdropState,
-                    useBackdropBlur = useBackdropBlur,
-                    onSearchClick = onSearchClick,
-                    onProfileClick = { showAccountSheet = true },
-                    onSpacesClick = { showSpaceSelectorSheet = true },
-                    onNewEntryClick = onNewEntryClick,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .zIndex(3f)
-                )
+                    // Top continuous gradient field over the upper 14.dp feather edge of the timeline
+                    DailySummaryBar(
+                        summary = state.dailySummary,
+                        headerHeight = headerHeight,
+                        prevDaySummary = state.prevDaySummary,
+                        nextDaySummary = state.nextDaySummary,
+                        zoneId = state.zoneId,
+                        headerScrollState = headerScrollState,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .zIndex(1f)
+                    )
+
+                    // Floating single-row frosted controls over the timeline:
+                    // Profile | Spaces (centered) | Search | New entry
+                    FloatingTimelineControls(
+                        showSearchButton = hasSpaces,
+                        showNewEntryButton = hasSpaces,
+                        backdropState = backdropState,
+                        useBackdropBlur = useBackdropBlur,
+                        onSearchClick = onSearchClick,
+                        onProfileClick = { showAccountSheet = true },
+                        onSpacesClick = { showSpaceSelectorSheet = true },
+                        onNewEntryClick = onNewEntryClick,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .zIndex(3f)
+                    )
+                }
             }
-        }
         }
     }
 
@@ -707,61 +738,14 @@ private fun FloatingTimelineControls(
     val spacesLabel = stringResource(R.string.spaces)
     val searchLabel = stringResource(R.string.search_entries)
 
-    Column(
+    Layout(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        if (showSearchButton) {
-            FrostedPillSurface(
-                onClick = onSearchClick,
-                backdropState = backdropState,
-                useBackdropBlur = useBackdropBlur,
-                shape = CircleShape,
-                borderColor = DuospectColors.BorderStrong.copy(alpha = 0.80f),
-                shadowElevation = 4.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .defaultMinSize(minHeight = 48.dp)
-                    .semantics {
-                        contentDescription = searchLabel
-                    }
-                    .testTag("search_entries_button")
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .padding(horizontal = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Search,
-                        contentDescription = null,
-                        tint = DuospectColors.TextSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = searchLabel,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = DuospectColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("bottom_controls_bar")
-        ) {
-            // Left: circular frosted Profile control
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag("bottom_controls_bar"),
+        content = {
+            // 0: Profile
             FrostedCircleButton(
                 onClick = onProfileClick,
                 backdropState = backdropState,
@@ -769,9 +753,7 @@ private fun FloatingTimelineControls(
                 accessibilityLabel = stringResource(R.string.profile),
                 diameter = controlDiameter,
                 borderColor = DuospectColors.BorderMuted.copy(alpha = 0.85f),
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .testTag("account_button")
+                modifier = Modifier.testTag("account_button")
             ) {
                 Icon(
                     imageVector = Icons.Outlined.PersonOutline,
@@ -781,7 +763,7 @@ private fun FloatingTimelineControls(
                 )
             }
 
-            // Center: rounded frosted Spaces pill (layers icon + visible "Spaces" text)
+            // 1: Spaces pill
             FrostedPillSurface(
                 onClick = onSpacesClick,
                 backdropState = backdropState,
@@ -790,7 +772,6 @@ private fun FloatingTimelineControls(
                 borderColor = DuospectColors.BorderStrong.copy(alpha = 0.85f),
                 shadowElevation = 5.dp,
                 modifier = Modifier
-                    .align(Alignment.Center)
                     .height(controlDiameter)
                     .defaultMinSize(minWidth = controlDiameter, minHeight = controlDiameter)
                     .semantics {
@@ -801,26 +782,47 @@ private fun FloatingTimelineControls(
                 Row(
                     modifier = Modifier
                         .height(controlDiameter)
-                        .padding(horizontal = 18.dp),
+                        .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Layers,
                         contentDescription = null,
                         tint = DuospectColors.TextPrimary,
-                        modifier = Modifier.size(iconSize)
+                        modifier = Modifier.size(20.dp)
                     )
                     Text(
                         text = spacesLabel,
                         style = MaterialTheme.typography.labelLarge,
                         color = DuospectColors.TextPrimary,
-                        maxLines = 1
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
 
-            // Right: circular frosted New entry calendar-plus control (equal height, icon size, frost, vertical alignment)
+            // 2 (optional): Compact frosted Search icon button matching height/shape/finish
+            if (showSearchButton) {
+                FrostedCircleButton(
+                    onClick = onSearchClick,
+                    backdropState = backdropState,
+                    useBackdropBlur = useBackdropBlur,
+                    accessibilityLabel = searchLabel,
+                    diameter = controlDiameter,
+                    borderColor = DuospectColors.BorderMuted.copy(alpha = 0.85f),
+                    modifier = Modifier.testTag("search_entries_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Search,
+                        contentDescription = null,
+                        tint = DuospectColors.TextPrimary,
+                        modifier = Modifier.size(iconSize)
+                    )
+                }
+            }
+
+            // 3 (optional): New entry
             if (showNewEntryButton) {
                 FrostedCircleButton(
                     onClick = onNewEntryClick,
@@ -829,9 +831,7 @@ private fun FloatingTimelineControls(
                     accessibilityLabel = stringResource(R.string.new_entry),
                     diameter = controlDiameter,
                     borderColor = DuospectColors.BorderContrast.copy(alpha = 0.55f),
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .testTag("new_entry_button")
+                    modifier = Modifier.testTag("new_entry_button")
                 ) {
                     Icon(
                         imageVector = DuospectIcons.CalendarPlus,
@@ -840,6 +840,56 @@ private fun FloatingTimelineControls(
                         modifier = Modifier.size(iconSize)
                     )
                 }
+            }
+        }
+    ) { measurables, constraints ->
+        val barW = constraints.maxWidth
+        val childConstraints = Constraints(maxWidth = barW, maxHeight = controlDiameter.roundToPx())
+        val placeables = measurables.map { it.measure(childConstraints) }
+
+        val profileP = placeables[0]
+        val spacesP = placeables[1]
+        var nextIdx = 2
+        val searchP: Placeable? = if (showSearchButton) placeables[nextIdx++] else null
+        val newP: Placeable? = if (showNewEntryButton) placeables[nextIdx] else null
+
+        val barH = placeables.maxOf { it.height }.coerceAtLeast(controlDiameter.roundToPx())
+        val minGapPx = 6.dp.roundToPx()
+        val profileX = 0
+        val newX = if (newP != null) (barW - newP.width) else barW
+        val idealSpacesX = ((barW - spacesP.width) / 2).coerceAtLeast(profileP.width + minGapPx)
+
+        val spacesX: Int
+        val searchX: Int?
+        when {
+            searchP != null && newP != null -> {
+                val maxRightForSpaces = newX - searchP.width - minGapPx * 2
+                val maxSpacesX = (maxRightForSpaces - spacesP.width).coerceAtLeast(profileP.width + minGapPx)
+                spacesX = min(idealSpacesX, maxSpacesX)
+                val rightGapStart = spacesX + spacesP.width
+                val rightSpace = newX - rightGapStart
+                searchX = rightGapStart + ((rightSpace - searchP.width) / 2)
+                    .coerceIn(minGapPx / 2, (rightSpace - searchP.width).coerceAtLeast(0))
+            }
+            searchP != null && newP == null -> {
+                val sx = (barW - searchP.width)
+                spacesX = min(idealSpacesX, (sx - minGapPx - spacesP.width).coerceAtLeast(profileP.width + minGapPx))
+                searchX = sx
+            }
+            else -> {
+                spacesX = idealSpacesX
+                searchX = null
+            }
+        }
+
+        layout(barW, barH) {
+            profileP.placeRelative(profileX, (barH - profileP.height) / 2)
+            spacesP.placeRelative(spacesX, (barH - spacesP.height) / 2)
+            if (searchP != null && searchX != null) {
+                searchP.placeRelative(searchX, (barH - searchP.height) / 2)
+            }
+            if (newP != null) {
+                newP.placeRelative(newX, (barH - newP.height) / 2)
             }
         }
     }

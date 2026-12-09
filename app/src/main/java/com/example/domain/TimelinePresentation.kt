@@ -75,7 +75,8 @@ data class DailyModeSummary(
 
 data class DailyGradientStop(
     val fraction: Float,
-    val color: Color
+    val color: Color,
+    val activity: Float = 0f
 )
 
 data class DailySummaryState(
@@ -222,16 +223,21 @@ object SpaceBlockEngine {
 
 object DailySummaryEngine {
 
-    private const val GRADIENT_BUCKETS = 144
-    private const val MODE_FADE_WIDTH = 0.032f
-    private const val POINT_HALF_WIDTH = 0.024f
-    private const val PRIMARY_HALO_WIDTH = 0.056f
+    private const val GRADIENT_BUCKETS = 192
+    private const val MIN_ACTIVE_WEIGHT = 0.002f
+    private const val EDGE_END_PINCH_WIDTH = 0.022f
     private val NEUTRAL_TINT = Color(0xFFA1A1AA)
 
     private data class NormalizedInterval(
         val startFrac: Float,
         val endFrac: Float,
         val isZeroDuration: Boolean
+    )
+
+    private val NORMALIZED_INTERVAL_COMPARATOR = compareBy<NormalizedInterval>(
+        { it.startFrac },
+        { it.endFrac },
+        { it.isZeroDuration }
     )
 
     fun compute(
@@ -325,7 +331,7 @@ object DailySummaryEngine {
     ): List<DailyGradientStop> {
         val bg = DuospectColors.Background
         if (intervalsBySpaceAndMode.isEmpty()) {
-            return listOf(DailyGradientStop(0f, bg), DailyGradientStop(1f, bg))
+            return listOf(DailyGradientStop(0f, bg, 0f), DailyGradientStop(1f, bg, 0f))
         }
 
         val bucketCount = GRADIENT_BUCKETS + 1
@@ -333,16 +339,19 @@ object DailySummaryEngine {
         val sumG = FloatArray(bucketCount)
         val sumB = FloatArray(bucketCount)
         val sumW = FloatArray(bucketCount)
-        val maxW = FloatArray(bucketCount)
+        val maxSpanActivity = FloatArray(bucketCount)
+        val densityAcc = FloatArray(bucketCount)
 
-        // Sort spaceIds deterministically so floating-point accumulation is 100% order-independent
+        // Sort spaceIds and per-space intervals deterministically so accumulation is order-independent
         val sortedSpaceIds = intervalsBySpaceAndMode.keys.sorted()
         val prospectWeights = FloatArray(bucketCount)
         val retrospectWeights = FloatArray(bucketCount)
         val primaryWeights = FloatArray(bucketCount)
 
         for (spaceId in sortedSpaceIds) {
-            val (prospectList, retrospectList) = intervalsBySpaceAndMode[spaceId] ?: continue
+            val (rawProspect, rawRetrospect) = intervalsBySpaceAndMode[spaceId] ?: continue
+            val prospectList = rawProspect.sortedWith(NORMALIZED_INTERVAL_COMPARATOR)
+            val retrospectList = rawRetrospect.sortedWith(NORMALIZED_INTERVAL_COMPARATOR)
             val palette = spaceColorsById[spaceId]
             val primaryColor = palette?.primaryColor
             val prospectColor = palette?.prospectColor ?: primaryColor ?: NEUTRAL_TINT
@@ -353,16 +362,26 @@ object DailySummaryEngine {
             primaryWeights.fill(0f)
 
             for (iv in prospectList) {
-                accumulateIntervalWeights(iv, prospectWeights, MODE_FADE_WIDTH, POINT_HALF_WIDTH, 1.0f)
-                if (primaryColor != null) {
-                    accumulateIntervalWeights(iv, primaryWeights, PRIMARY_HALO_WIDTH, PRIMARY_HALO_WIDTH * 0.9f, 0.38f)
-                }
+                accumulateIntervalProfile(
+                    iv = iv,
+                    outModeWeights = prospectWeights,
+                    outMaxActivity = maxSpanActivity,
+                    outDensityAcc = densityAcc,
+                    peakWeight = 1.0f,
+                    includePrimary = primaryColor != null,
+                    outPrimaryWeights = primaryWeights
+                )
             }
             for (iv in retrospectList) {
-                accumulateIntervalWeights(iv, retrospectWeights, MODE_FADE_WIDTH, POINT_HALF_WIDTH, 1.0f)
-                if (primaryColor != null) {
-                    accumulateIntervalWeights(iv, primaryWeights, PRIMARY_HALO_WIDTH, PRIMARY_HALO_WIDTH * 0.9f, 0.38f)
-                }
+                accumulateIntervalProfile(
+                    iv = iv,
+                    outModeWeights = retrospectWeights,
+                    outMaxActivity = maxSpanActivity,
+                    outDensityAcc = densityAcc,
+                    peakWeight = 1.0f,
+                    includePrimary = primaryColor != null,
+                    outPrimaryWeights = primaryWeights
+                )
             }
 
             for (b in 0 until bucketCount) {
@@ -372,7 +391,6 @@ object DailySummaryEngine {
                     sumG[b] += prospectColor.green * pw
                     sumB[b] += prospectColor.blue * pw
                     sumW[b] += pw
-                    if (pw > maxW[b]) maxW[b] = pw
                 }
                 val rw = retrospectWeights[b]
                 if (rw > 0.001f) {
@@ -380,7 +398,6 @@ object DailySummaryEngine {
                     sumG[b] += retrospectColor.green * rw
                     sumB[b] += retrospectColor.blue * rw
                     sumW[b] += rw
-                    if (rw > maxW[b]) maxW[b] = rw
                 }
                 if (primaryColor != null) {
                     val bw = primaryWeights[b]
@@ -389,80 +406,235 @@ object DailySummaryEngine {
                         sumG[b] += primaryColor.green * bw
                         sumB[b] += primaryColor.blue * bw
                         sumW[b] += bw
-                        if (bw > maxW[b]) maxW[b] = bw
                     }
                 }
             }
         }
 
-        val sampledColors = Array(bucketCount) { b ->
-            val tw = sumW[b]
-            if (tw <= 0.002f) {
-                bg
-            } else {
-                val invW = 1f / tw
-                val blended = Color(
-                    red = (sumR[b] * invW).coerceIn(0f, 1f),
-                    green = (sumG[b] * invW).coerceIn(0f, 1f),
-                    blue = (sumB[b] * invW).coerceIn(0f, 1f),
-                    alpha = 1f
+        // Smooth raw contour activity across adjacent buckets for C2-like curves without flat plateaus
+        val rawActivity = FloatArray(bucketCount)
+        for (b in 0 until bucketCount) {
+            if (sumW[b] > MIN_ACTIVE_WEIGHT) {
+                val peak = maxSpanActivity[b].coerceIn(0f, 1f)
+                val overlapBoost = (1f - exp(-densityAcc[b] * 0.62f)).coerceIn(0f, 1f)
+                // Long single spans swell moderately; dense overlapping clusters swell fuller
+                val combined = (peak * 0.62f + overlapBoost * 0.44f).coerceIn(0f, 1f)
+                val x = b.toFloat() / GRADIENT_BUCKETS.toFloat()
+                val edgePinch = min(
+                    smoothStep((x / EDGE_END_PINCH_WIDTH).coerceIn(0f, 1f)),
+                    smoothStep(((1f - x) / EDGE_END_PINCH_WIDTH).coerceIn(0f, 1f))
                 )
-                val intensity = (maxW[b].coerceIn(0f, 1f) * 0.44f + (1f - exp(-tw * 0.42f)) * 0.18f)
-                    .coerceIn(0f, 0.62f)
-                lerp(bg, blended, intensity)
+                rawActivity[b] = combined * edgePinch
+            }
+        }
+
+        // Multi-pass zero-preserving binomial smooth so transitions curve gracefully yet stay calm in gaps
+        var currAct = rawActivity
+        var scratchAct = FloatArray(bucketCount)
+        repeat(3) {
+            scratchAct[0] = 0f
+            scratchAct[bucketCount - 1] = 0f
+            for (b in 1 until bucketCount - 1) {
+                if (currAct[b] <= 0.0005f && currAct[b - 1] <= 0.0005f && currAct[b + 1] <= 0.0005f) {
+                    scratchAct[b] = 0f
+                } else {
+                    scratchAct[b] = currAct[b - 1] * 0.22f + currAct[b] * 0.56f + currAct[b + 1] * 0.22f
+                }
+            }
+            val tmp = currAct
+            currAct = scratchAct
+            scratchAct = tmp
+        }
+
+        // Trim tiny smoothing tails back to exact 0f and preserve saturated blended hue at active samples
+        val sampledColors = Array(bucketCount) { bg }
+        val sampledActivities = FloatArray(bucketCount)
+        for (b in 0 until bucketCount) {
+            val smoothed = currAct[b]
+            val cleanedActivity = if (smoothed <= 0.012f) {
+                0f
+            } else {
+                ((smoothed - 0.012f) / 0.988f).coerceIn(0f, 1f)
+            }
+            sampledActivities[b] = cleanedActivity
+            if (cleanedActivity <= MIN_ACTIVE_WEIGHT) {
+                sampledColors[b] = bg
+                sampledActivities[b] = 0f
+            } else {
+                // Find weighted hue from this bucket or nearest active neighbor within smoothing skirt
+                val hueColor = resolveBlendedHueNear(b, sumR, sumG, sumB, sumW, bucketCount) ?: bg
+                // Keep hue luminous along tapered tips so thickness + Canvas alpha control the fade cleanly
+                val vibrancy = (0.64f + 0.36f * cleanedActivity).coerceIn(0.64f, 1.0f)
+                sampledColors[b] = lerp(bg, hueColor, vibrancy)
             }
         }
 
         val compressed = ArrayList<DailyGradientStop>(bucketCount)
-        compressed.add(DailyGradientStop(0f, sampledColors[0]))
-        var lastEmitted = sampledColors[0]
+        compressed.add(DailyGradientStop(0f, sampledColors[0], sampledActivities[0]))
+        var lastColor = sampledColors[0]
+        var lastActivity = sampledActivities[0]
         for (b in 1 until bucketCount - 1) {
             val c = sampledColors[b]
-            val next = sampledColors[b + 1]
-            val sameAsPrev = colorClose(c, lastEmitted)
-            val sameAsNext = colorClose(c, next)
-            if (!(sameAsPrev && sameAsNext)) {
-                compressed.add(DailyGradientStop(b.toFloat() / GRADIENT_BUCKETS.toFloat(), c))
-                lastEmitted = c
+            val a = sampledActivities[b]
+            val nextC = sampledColors[b + 1]
+            val nextA = sampledActivities[b + 1]
+            val samePrev = colorClose(c, lastColor) && abs(a - lastActivity) < 0.004f
+            val sameNext = colorClose(c, nextC) && abs(a - nextA) < 0.004f
+            if (!(samePrev && sameNext)) {
+                compressed.add(DailyGradientStop(b.toFloat() / GRADIENT_BUCKETS.toFloat(), c, a))
+                lastColor = c
+                lastActivity = a
             }
         }
-        compressed.add(DailyGradientStop(1f, sampledColors[bucketCount - 1]))
+        compressed.add(DailyGradientStop(1f, sampledColors[bucketCount - 1], sampledActivities[bucketCount - 1]))
         return compressed
     }
 
-    private fun accumulateIntervalWeights(
+    private fun resolveBlendedHueNear(
+        bucket: Int,
+        sumR: FloatArray,
+        sumG: FloatArray,
+        sumB: FloatArray,
+        sumW: FloatArray,
+        bucketCount: Int
+    ): Color? {
+        val tw = sumW[bucket]
+        if (tw > MIN_ACTIVE_WEIGHT) {
+            val invW = 1f / tw
+            return Color(
+                red = (sumR[bucket] * invW).coerceIn(0f, 1f),
+                green = (sumG[bucket] * invW).coerceIn(0f, 1f),
+                blue = (sumB[bucket] * invW).coerceIn(0f, 1f),
+                alpha = 1f
+            )
+        }
+        for (offset in 1..4) {
+            val left = bucket - offset
+            if (left >= 0 && sumW[left] > MIN_ACTIVE_WEIGHT) {
+                val invW = 1f / sumW[left]
+                return Color(
+                    red = (sumR[left] * invW).coerceIn(0f, 1f),
+                    green = (sumG[left] * invW).coerceIn(0f, 1f),
+                    blue = (sumB[left] * invW).coerceIn(0f, 1f),
+                    alpha = 1f
+                )
+            }
+            val right = bucket + offset
+            if (right < bucketCount && sumW[right] > MIN_ACTIVE_WEIGHT) {
+                val invW = 1f / sumW[right]
+                return Color(
+                    red = (sumR[right] * invW).coerceIn(0f, 1f),
+                    green = (sumG[right] * invW).coerceIn(0f, 1f),
+                    blue = (sumB[right] * invW).coerceIn(0f, 1f),
+                    alpha = 1f
+                )
+            }
+        }
+        return null
+    }
+
+    private fun accumulateIntervalProfile(
         iv: NormalizedInterval,
-        outWeights: FloatArray,
-        fadeWidth: Float,
-        pointHalfWidth: Float,
-        peakWeight: Float
+        outModeWeights: FloatArray,
+        outMaxActivity: FloatArray,
+        outDensityAcc: FloatArray,
+        peakWeight: Float,
+        includePrimary: Boolean,
+        outPrimaryWeights: FloatArray
     ) {
-        val lastIdx = outWeights.lastIndex
-        val sMin = if (iv.isZeroDuration) (iv.startFrac - pointHalfWidth) else (iv.startFrac - fadeWidth)
-        val eMax = if (iv.isZeroDuration) (iv.startFrac + pointHalfWidth) else (iv.endFrac + fadeWidth)
+        val lastIdx = outModeWeights.lastIndex
+        val spanLen = if (iv.isZeroDuration) 0f else (iv.endFrac - iv.startFrac).coerceAtLeast(0f)
+        // Wide, gentle skirts so tails glide smoothly into the background; short points get a slightly wider tail to remain legible ripples
+        val modeSkirt = if (iv.isZeroDuration || spanLen < 0.014f) {
+            0.028f
+        } else {
+            (0.024f + min(spanLen * 0.12f, 0.018f))
+        }
+        val haloSkirt = modeSkirt * 1.35f
+
+        val sMin = iv.startFrac - haloSkirt
+        val eMax = (if (iv.isZeroDuration) iv.startFrac else iv.endFrac) + haloSkirt
         val bStart = max(0, (sMin * lastIdx).toInt() - 1)
         val bEnd = min(lastIdx, (eMax * lastIdx).toInt() + 1)
 
+        // Duration scale: isolated ~20m point -> ~0.36 delicate ripple; 3h session -> ~0.68 broad swell; 7h+ -> ~0.78 dome
+        val durationScale = if (iv.isZeroDuration) {
+            0.34f
+        } else {
+            (0.38f + 0.42f * smoothStep((spanLen / 0.20f).coerceIn(0f, 1f))).coerceIn(0.38f, 0.80f)
+        }
+
         for (b in bStart..bEnd) {
             val x = b.toFloat() / lastIdx.toFloat()
-            val w = if (iv.isZeroDuration) {
+            val modeEnvelope = if (iv.isZeroDuration) {
                 val d = abs(x - iv.startFrac)
-                if (d >= pointHalfWidth) 0f else smoothStep(1f - d / pointHalfWidth) * peakWeight * 0.9f
+                if (d >= modeSkirt) 0f else {
+                    smoothStep(1f - d / modeSkirt)
+                }
             } else {
                 when {
-                    x in iv.startFrac..iv.endFrac -> peakWeight
+                    x in iv.startFrac..iv.endFrac -> {
+                        val distStart = x - iv.startFrac
+                        val distEnd = iv.endFrac - x
+                        val shoulder = min(spanLen * 0.42f, 0.048f).coerceAtLeast(0.006f)
+                        val edgeT = smoothStep((min(distStart, distEnd) / shoulder).coerceIn(0f, 1f))
+                        // Seam at boundary matches skirt peak (0.48) cleanly so the upper contour bends smoothly
+                        val shoulderShape = 0.48f + 0.52f * edgeT
+                        // Subtle convex crown so long stretches stay gently curved without pinching to a point
+                        val mid = (iv.startFrac + iv.endFrac) * 0.5f
+                        val normDist = if (spanLen > 0.001f) abs(x - mid) / (spanLen * 0.5f) else 0f
+                        val arch = 0.87f + 0.13f * smoothStep((1f - normDist).coerceIn(0f, 1f))
+                        shoulderShape * arch
+                    }
                     x < iv.startFrac -> {
                         val d = iv.startFrac - x
-                        if (d >= fadeWidth) 0f else smoothStep(1f - d / fadeWidth) * peakWeight
+                        if (d >= modeSkirt) 0f else {
+                            smoothStep(1f - d / modeSkirt) * 0.48f
+                        }
                     }
                     else -> {
                         val d = x - iv.endFrac
-                        if (d >= fadeWidth) 0f else smoothStep(1f - d / fadeWidth) * peakWeight
+                        if (d >= modeSkirt) 0f else {
+                            smoothStep(1f - d / modeSkirt) * 0.48f
+                        }
                     }
                 }
             }
-            if (w > outWeights[b]) {
-                outWeights[b] = w
+
+            if (modeEnvelope > 0.001f) {
+                val mw = modeEnvelope * peakWeight
+                if (mw > outModeWeights[b]) {
+                    outModeWeights[b] = mw
+                }
+                val shapedActivity = modeEnvelope * durationScale
+                if (shapedActivity > outMaxActivity[b]) {
+                    outMaxActivity[b] = shapedActivity
+                }
+                outDensityAcc[b] += modeEnvelope * (0.28f + 0.36f * durationScale)
+            }
+
+            if (includePrimary) {
+                val haloEnvelope = if (iv.isZeroDuration) {
+                    val d = abs(x - iv.startFrac)
+                    if (d >= haloSkirt) 0f else {
+                        smoothStep(1f - d / haloSkirt) * 0.34f
+                    }
+                } else {
+                    when {
+                        x in iv.startFrac..iv.endFrac -> 0.32f
+                        x < iv.startFrac -> {
+                            val d = iv.startFrac - x
+                            if (d >= haloSkirt) 0f else smoothStep(1f - d / haloSkirt) * 0.32f
+                        }
+                        else -> {
+                            val d = x - iv.endFrac
+                            if (d >= haloSkirt) 0f else smoothStep(1f - d / haloSkirt) * 0.32f
+                        }
+                    }
+                }
+                if (haloEnvelope > outPrimaryWeights[b]) {
+                    outPrimaryWeights[b] = haloEnvelope
+                }
             }
         }
     }
@@ -482,13 +654,18 @@ object DailySummaryEngine {
     fun normalizeGradientStops(stops: List<DailyGradientStop>): List<DailyGradientStop> {
         val bg = DuospectColors.Background
         if (stops.isEmpty()) {
-            return listOf(DailyGradientStop(0f, bg), DailyGradientStop(1f, bg))
+            return listOf(DailyGradientStop(0f, bg, 0f), DailyGradientStop(1f, bg, 0f))
         }
-        val sorted = stops.map { DailyGradientStop(it.fraction.coerceIn(0f, 1f), it.color) }
-            .sortedBy { it.fraction }
+        val sorted = stops.map {
+            DailyGradientStop(
+                fraction = it.fraction.coerceIn(0f, 1f),
+                color = it.color,
+                activity = it.activity.coerceIn(0f, 1f)
+            )
+        }.sortedBy { it.fraction }
         val out = ArrayList<DailyGradientStop>(sorted.size + 2)
         if (sorted.first().fraction > 0.0001f) {
-            out.add(DailyGradientStop(0f, sorted.first().color))
+            out.add(DailyGradientStop(0f, sorted.first().color, sorted.first().activity))
         }
         for (s in sorted) {
             if (out.isEmpty() || abs(out.last().fraction - s.fraction) > 0.0001f) {
@@ -496,19 +673,23 @@ object DailySummaryEngine {
             }
         }
         if (out.last().fraction < 0.9999f) {
-            out.add(DailyGradientStop(1f, out.last().color))
+            out.add(DailyGradientStop(1f, out.last().color, out.last().activity))
         }
         if (out.size == 1) {
-            out.add(DailyGradientStop(1f, out[0].color))
+            out.add(DailyGradientStop(1f, out[0].color, out[0].activity))
         }
         return out
     }
 
-    fun evaluateGradientColorAt(stops: List<DailyGradientStop>, fraction: Float): Color {
-        if (stops.isEmpty()) return DuospectColors.Background
+    fun evaluateGradientSampleAt(stops: List<DailyGradientStop>, fraction: Float): DailyGradientStop {
+        if (stops.isEmpty()) return DailyGradientStop(fraction.coerceIn(0f, 1f), DuospectColors.Background, 0f)
         val x = fraction.coerceIn(0f, 1f)
-        if (stops.size == 1 || x <= stops.first().fraction) return stops.first().color
-        if (x >= stops.last().fraction) return stops.last().color
+        if (stops.size == 1 || x <= stops.first().fraction) {
+            return stops.first().copy(fraction = x)
+        }
+        if (x >= stops.last().fraction) {
+            return stops.last().copy(fraction = x)
+        }
 
         var lo = 0
         var hi = stops.lastIndex
@@ -523,14 +704,26 @@ object DailySummaryEngine {
         val a = stops[lo]
         val b = stops[hi]
         val span = b.fraction - a.fraction
-        if (span <= 1e-6f) return a.color
+        if (span <= 1e-6f) return a.copy(fraction = x)
         val t = ((x - a.fraction) / span).coerceIn(0f, 1f)
-        return lerp(a.color, b.color, t)
+        return DailyGradientStop(
+            fraction = x,
+            color = lerp(a.color, b.color, t),
+            activity = a.activity + (b.activity - a.activity) * t
+        )
+    }
+
+    fun evaluateGradientColorAt(stops: List<DailyGradientStop>, fraction: Float): Color {
+        return evaluateGradientSampleAt(stops, fraction).color
+    }
+
+    fun evaluateGradientActivityAt(stops: List<DailyGradientStop>, fraction: Float): Float {
+        return evaluateGradientSampleAt(stops, fraction).activity
     }
 
     /**
      * Smoothly blends two compressed stop lists of potentially different lengths by merging the
-     * sorted union of stop coordinates and evaluating each list piecewise-linearly at every stop.
+     * sorted union of stop coordinates and evaluating both contour activity and color at every x.
      */
     fun blendGradientStops(
         stopsA: List<DailyGradientStop>,
@@ -561,14 +754,29 @@ object DailySummaryEngine {
                 }
             }
             if (lastX < 0f || x - lastX > 0.0001f) {
-                val cA = evaluateGradientColorAt(normA, x)
-                val cB = evaluateGradientColorAt(normB, x)
-                merged.add(DailyGradientStop(x, lerp(cA, cB, f)))
+                val sA = evaluateGradientSampleAt(normA, x)
+                val sB = evaluateGradientSampleAt(normB, x)
+                val blendedActivity = sA.activity + (sB.activity - sA.activity) * f
+                val blendedColor = if (sA.activity <= 0.001f && sB.activity <= 0.001f) {
+                    lerp(sA.color, sB.color, f)
+                } else if (blendedActivity <= 0.002f) {
+                    DuospectColors.Background
+                } else {
+                    val wA = (1f - f) * sA.activity
+                    val wB = f * sB.activity
+                    val totalW = wA + wB
+                    if (totalW <= 1e-5f) {
+                        lerp(sA.color, sB.color, f)
+                    } else {
+                        lerp(sA.color, sB.color, (wB / totalW).coerceIn(0f, 1f))
+                    }
+                }
+                merged.add(DailyGradientStop(x, blendedColor, blendedActivity))
                 lastX = x
             }
         }
         if (merged.size == 1) {
-            merged.add(DailyGradientStop(1f, merged[0].color))
+            merged.add(DailyGradientStop(1f, merged[0].color, merged[0].activity))
         }
         return merged
     }

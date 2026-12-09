@@ -287,4 +287,58 @@ class TimelinePresentationTest {
         val litEveningStop = withGammaOn.gradientStops.first { it.fraction in 0.68f..0.71f }
         assertTrue(litEveningStop.color != DuospectColors.Background)
     }
+
+    @Test
+    fun `ribbon activity contour tapers cleanly at quiet ends, differentiates short vs dense swells, and blends contours across days`() {
+        val date = LocalDate.of(2026, 12, 7)
+        val utc = ZoneId.of("UTC")
+        val colors = mapOf(
+            "s1" to SpaceColorPalette(primaryHex = "#10B981", prospectHex = "#2DD4BF", retrospectHex = "#14B8A6")
+        )
+        val modes = mapOf("s1" to SpaceDisplayMode.ON)
+
+        // 1. Empty day -> zero activity everywhere
+        val empty = DailySummaryEngine.compute(date, utc, emptyList(), modes, isLoading = false, spaceColorsById = colors)
+        assertTrue(empty.gradientStops.all { it.activity == 0f && it.color == DuospectColors.Background })
+
+        // 2. Single short 20m entry -> small ripple peak, smaller than multi-hour cluster, tapering to 0 on both sides
+        val shortRec = record("short", "s1", "Focus", EntryMode.RETROSPECT, "2026-12-07T12:10:00Z", "2026-12-07T12:30:00Z")
+        val shortSummary = DailySummaryEngine.compute(date, utc, listOf(shortRec), modes, isLoading = false, spaceColorsById = colors)
+        val shortPeak = DailySummaryEngine.evaluateGradientActivityAt(shortSummary.gradientStops, 12.33f / 24f)
+        assertTrue("Short entry ripple should be visible ($shortPeak)", shortPeak in 0.15f..0.52f)
+        assertEquals(0f, shortSummary.gradientStops.first().activity, 0.001f)
+        assertEquals(0f, shortSummary.gradientStops.last().activity, 0.001f)
+        assertEquals(0f, DailySummaryEngine.evaluateGradientActivityAt(shortSummary.gradientStops, 0.2f), 0.001f)
+        assertEquals(0f, DailySummaryEngine.evaluateGradientActivityAt(shortSummary.gradientStops, 0.8f), 0.001f)
+
+        // 3. Two separated dense clusters -> higher swells with completely quiet 0-activity gap between them
+        val c1 = record("c1", "s1", "Focus", EntryMode.RETROSPECT, "2026-12-07T07:00:00Z", "2026-12-07T10:30:00Z")
+        val c2 = record("c2", "s1", "Focus", EntryMode.RETROSPECT, "2026-12-07T08:00:00Z", "2026-12-07T09:45:00Z")
+        val c3 = record("c3", "s1", "Focus", EntryMode.PROSPECT, "2026-12-07T15:30:00Z", "2026-12-07T19:00:00Z")
+        val twoClusterSummary = DailySummaryEngine.compute(date, utc, listOf(c1, c2, c3), modes, isLoading = false, spaceColorsById = colors)
+        val morningPeak = DailySummaryEngine.evaluateGradientActivityAt(twoClusterSummary.gradientStops, 8.75f / 24f)
+        val midGap = DailySummaryEngine.evaluateGradientActivityAt(twoClusterSummary.gradientStops, 13.0f / 24f)
+        val afternoonPeak = DailySummaryEngine.evaluateGradientActivityAt(twoClusterSummary.gradientStops, 17.25f / 24f)
+        assertTrue("Cluster swell ($morningPeak) should clearly rise above short ripple ($shortPeak)", morningPeak > shortPeak + 0.12f)
+        assertTrue("Afternoon swell should be active ($afternoonPeak)", afternoonPeak > 0.40f)
+        assertEquals("Quiet gap should narrow completely to zero", 0f, midGap, 0.001f)
+        assertEquals(DuospectColors.Background, DailySummaryEngine.evaluateGradientColorAt(twoClusterSummary.gradientStops, 13.0f / 24f))
+
+        // 4. Nearly full day -> still tapers smoothly at 00:00 & 24:00 (no vertical caps)
+        val fullRec = record("full", "s1", "Focus", EntryMode.RETROSPECT, "2026-12-07T00:00:00Z", "2026-12-08T00:00:00Z")
+        val fullSummary = DailySummaryEngine.compute(date, utc, listOf(fullRec), modes, isLoading = false, spaceColorsById = colors)
+        assertEquals(0f, fullSummary.gradientStops.first().activity, 0.001f)
+        assertEquals(0f, fullSummary.gradientStops.last().activity, 0.001f)
+        assertTrue(DailySummaryEngine.evaluateGradientActivityAt(fullSummary.gradientStops, 0.5f) > 0.5f)
+
+        // 5. Cross-day interpolation blends BOTH contour activity & color smoothly without muddy dark artifacts
+        val blendedHalf = DailySummaryEngine.blendGradientStops(twoClusterSummary.gradientStops, shortSummary.gradientStops, 0.5f)
+        val halfMorningAct = DailySummaryEngine.evaluateGradientActivityAt(blendedHalf, 8.75f / 24f)
+        val halfShortAct = DailySummaryEngine.evaluateGradientActivityAt(blendedHalf, 12.33f / 24f)
+        assertEquals(morningPeak * 0.5f, halfMorningAct, 0.03f)
+        assertEquals(shortPeak * 0.5f, halfShortAct, 0.03f)
+        val halfMorningColor = DailySummaryEngine.evaluateGradientColorAt(blendedHalf, 8.75f / 24f)
+        val expectedMorningColor = DailySummaryEngine.evaluateGradientColorAt(twoClusterSummary.gradientStops, 8.75f / 24f)
+        assertEquals(expectedMorningColor.green, halfMorningColor.green, 0.03f)
+    }
 }
