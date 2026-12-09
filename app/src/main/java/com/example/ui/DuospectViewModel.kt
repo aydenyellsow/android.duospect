@@ -17,9 +17,13 @@ import com.example.data.prefs.SpacePresentationStore
 import com.example.data.repo.DuospectRepository
 import com.example.data.repo.WindowTimelineSnapshot
 import com.example.data.repo.WriteOutcome
+import com.example.data.tracker.InMemoryActivityTrackerStore
+import com.example.data.tracker.NoOpActivitySignalSource
 import com.example.domain.ActionColorHelper
 import com.example.domain.ActionValidator
 import com.example.domain.ActionValueDefaults
+import com.example.domain.ActiveProspectSummary
+import com.example.domain.CurrentProspectResolver
 import com.example.domain.DailySummaryEngine
 import com.example.domain.DailySummaryState
 import com.example.domain.EntrySearchEngine
@@ -36,6 +40,9 @@ import com.example.domain.TimelineDisplayItem
 import com.example.domain.TimelineEngine
 import com.example.domain.TimelineRecord
 import com.example.domain.ValidationResult
+import com.example.domain.tracker.TrackerLiveSnapshot
+import com.example.tracker.ActivityTrackerController
+import com.example.ui.components.HeaderCarouselTokens
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -47,6 +54,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.LocalDate
@@ -63,7 +71,11 @@ class DuospectViewModel(
     private val repository: DuospectRepository,
     private val clockNowMillis: () -> Long = { System.currentTimeMillis() },
     private val zoneProvider: () -> ZoneId = { ZoneId.systemDefault() },
-    private val spacePresentationStore: SpacePresentationStore = InMemorySpacePresentationStore()
+    private val spacePresentationStore: SpacePresentationStore = InMemorySpacePresentationStore(),
+    private val trackerController: ActivityTrackerController = ActivityTrackerController(
+        store = InMemoryActivityTrackerStore(),
+        signalSource = NoOpActivitySignalSource()
+    )
 ) : ViewModel() {
 
     private val _authState = MutableStateFlow<AuthUiState>(
@@ -126,6 +138,14 @@ class DuospectViewModel(
     )
     val searchState: StateFlow<EntrySearchUiState> = _searchState.asStateFlow()
 
+    val trackerSnapshot: StateFlow<TrackerLiveSnapshot> = trackerController.snapshot
+
+    private val _isTrackerSheetOpen = MutableStateFlow(false)
+    val isTrackerSheetOpen: StateFlow<Boolean> = _isTrackerSheetOpen.asStateFlow()
+
+    private val _carouselPageRequest = MutableStateFlow<Pair<Int, Long>?>(null)
+    val carouselPageRequest: StateFlow<Pair<Int, Long>?> = _carouselPageRequest.asStateFlow()
+
     private val actionsCache = mutableMapOf<String, List<ActionItem>>()
     private var windowLoadJob: Job? = null
     private var prefetchJob: Job? = null
@@ -135,15 +155,18 @@ class DuospectViewModel(
     private var managerActionsLoadJob: Job? = null
     private var spaceDetailLoadJob: Job? = null
     private var searchLoadJob: Job? = null
+    private var trackerUiTickerJob: Job? = null
     private var windowGeneration: Long = 0L
     private var jumpRequestSeq: Long = 0L
     private var viewportCommandSeq: Long = 0L
     private var searchSessionSeq: Long = 0L
+    private var carouselRequestSeq: Long = 0L
     private var pendingHighlightEntryId: String? = null
     private var lastLoadedStartChunk: Long? = null
     private var lastLoadedEndChunk: Long? = null
     private var activeLoadChunkRange: LongRange? = null
     private var lastTravelDirection: Int = 0
+    private var recordsAtNow: List<TimelineRecord> = emptyList()
 
     private var lastDisplayBuildRecordsRef: List<TimelineRecord>? = null
     private var lastDisplayBuildModes: Map<String, SpaceDisplayMode>? = null
@@ -168,6 +191,90 @@ class DuospectViewModel(
         if (oauthManager.hasActiveSession()) {
             loadProfileAndInitialWindow()
         }
+        if (trackerController.snapshot.value.isTracking) {
+            startTrackerUiTicker()
+        }
+    }
+
+    // ---- Activity Tracker Controls ----
+
+    fun openTrackerSheet() {
+        trackerController.refreshPermissionAndResumeServiceIfNeeded()
+        _isTrackerSheetOpen.value = true
+    }
+
+    fun closeTrackerSheet() {
+        _isTrackerSheetOpen.value = false
+    }
+
+    fun recheckUsageAccessPermission() {
+        trackerController.refreshPermissionAndResumeServiceIfNeeded()
+    }
+
+    fun setTrackerAppInForeground(inForeground: Boolean) {
+        trackerController.setAppInForeground(inForeground)
+    }
+
+    fun sampleTrackerNow() {
+        trackerController.sampleNow()
+        refreshActiveProspectNow()
+    }
+
+    fun startActivityTracking() {
+        val started = trackerController.startTracking()
+        if (started) {
+            _carouselPageRequest.value = HeaderCarouselTokens.PAGE_ACTIVITY to ++carouselRequestSeq
+            startTrackerUiTicker()
+        }
+    }
+
+    fun finishActivitySession() {
+        trackerUiTickerJob?.cancel()
+        trackerUiTickerJob = null
+        trackerController.finishSession()
+    }
+
+    private fun startTrackerUiTicker() {
+        if (trackerUiTickerJob?.isActive == true) return
+        trackerUiTickerJob = viewModelScope.launch {
+            while (isActive) {
+                if (!trackerController.snapshot.value.isTracking) break
+                trackerController.sampleNow()
+                trackerController.refreshLiveDisplayTick()
+                refreshActiveProspectNow()
+                delay(1_000L)
+            }
+        }
+    }
+
+    fun refreshActiveProspectNow() {
+        val st = _timelineState.value
+        val updated = resolveActiveProspectForState(
+            records = st.records,
+            spaceModes = st.spaceModes,
+            zoneId = st.zoneId
+        )
+        if (updated != st.activeProspect) {
+            _timelineState.update { it.copy(activeProspect = updated) }
+        }
+    }
+
+    private fun resolveActiveProspectForState(
+        records: List<TimelineRecord>,
+        spaceModes: Map<String, SpaceDisplayMode>,
+        zoneId: ZoneId
+    ): ActiveProspectSummary? {
+        val nowMs = clockNowMillis()
+        if (repository.isRangeLoadedSync(nowMs, nowMs)) {
+            recordsAtNow = records
+        }
+        val sourceRecords = if (recordsAtNow.isNotEmpty()) recordsAtNow else records
+        return CurrentProspectResolver.resolve(
+            records = sourceRecords,
+            spaceModes = spaceModes,
+            nowMs = nowMs,
+            zoneId = zoneId
+        )
     }
 
     fun startSignIn(onLaunchBrowser: (Uri) -> Unit) {
@@ -480,6 +587,11 @@ class DuospectViewModel(
             } else {
                 st.highlightedItemId
             }
+            val resolvedProspect = resolveActiveProspectForState(
+                records = st.records,
+                spaceModes = updatedModes,
+                zoneId = st.zoneId
+            )
             st.copy(
                 spaceModes = updatedModes,
                 displayItems = displayItems,
@@ -487,7 +599,8 @@ class DuospectViewModel(
                 dailySummary = curSum,
                 prevDaySummary = prevSum,
                 nextDaySummary = nextSum,
-                highlightedItemId = updatedHighlight
+                highlightedItemId = updatedHighlight,
+                activeProspect = resolvedProspect
             )
         }
     }
@@ -772,6 +885,11 @@ class DuospectViewModel(
                         displayItems = displayItems,
                         existingHighlightId = st.highlightedItemId
                     )
+                    val resolvedProspect = resolveActiveProspectForState(
+                        records = snapshot.records,
+                        spaceModes = resolvedModes,
+                        zoneId = st.zoneId
+                    )
                     st.copy(
                         isLoading = false,
                         spaces = snapshot.spaces,
@@ -790,7 +908,8 @@ class DuospectViewModel(
                         hasNoSpaces = false,
                         errorMessage = snapshot.visibleAllFailedError,
                         retainedChunkCount = snapshot.retainedChunkCount,
-                        evictedChunkCount = snapshot.evictedChunkCount
+                        evictedChunkCount = snapshot.evictedChunkCount,
+                        activeProspect = resolvedProspect
                     )
                 }
 
@@ -810,6 +929,7 @@ class DuospectViewModel(
                 lastDisplayBuildModes = null
                 lastBuiltDisplayItems = emptyList()
                 pendingHighlightEntryId = null
+                recordsAtNow = emptyList()
                 _timelineState.update { st ->
                     val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
                         activeDate = st.activeDate,
@@ -836,7 +956,8 @@ class DuospectViewModel(
                         actionColorsById = emptyMap(),
                         partialFailures = emptyList(),
                         hasNoSpaces = true,
-                        errorMessage = null
+                        errorMessage = null,
+                        activeProspect = null
                     )
                 }
             }
@@ -1798,6 +1919,10 @@ class DuospectViewModel(
                                         ?: input.endTime.toEpochMilli()
                                 )
                                 repository.invalidateChunksInRange(minInv, maxInv)
+                                val nowMs = clockNowMillis()
+                                if (minInv <= nowMs && maxInv >= nowMs) {
+                                    recordsAtNow = emptyList()
+                                }
                                 completedSearchRangeKey = null
                                 _sheetState.value = EntrySheetState.Closed
                                 refreshTimeline(refreshSpaces = false)
@@ -1849,6 +1974,9 @@ class DuospectViewModel(
                         val endMs = TimelineEngine.parseInstantOrNull(entry.end_time)?.toEpochMilli()
                             ?: startMs
                         repository.invalidateChunksInRange(startMs, endMs)
+                        if (recordsAtNow.any { it.spaceEntry.entry.id == entryId }) {
+                            recordsAtNow = recordsAtNow.filterNot { it.spaceEntry.entry.id == entryId }
+                        }
                         completedSearchRangeKey = null
                         val zoneId = zoneProvider()
                         _searchState.update { st ->
@@ -2855,6 +2983,9 @@ class DuospectViewModel(
         cachedSummariesByDate.clear()
         completedSearchRangeKey = null
         pendingHighlightEntryId = null
+        recordsAtNow = emptyList()
+        _isTrackerSheetOpen.value = false
+        _carouselPageRequest.value = null
         _sheetState.value = EntrySheetState.Closed
         _actionManagerState.value = ActionManagerState.Closed
         _spaceManagerState.value = SpaceManagerState.Closed

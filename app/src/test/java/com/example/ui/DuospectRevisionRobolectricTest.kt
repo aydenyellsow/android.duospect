@@ -497,12 +497,14 @@ class DuospectRevisionRobolectricTest {
         composeRule.onNodeWithTag("selected_date_label").assertTextContains("Dec 15", substring = true)
         composeRule.onNodeWithTag("back_to_now_button").assertDoesNotExist()
 
-        // 1. Open Date Picker and cancel -> viewport untouched
+        // 1. Open inline calendar and dismiss outside -> viewport untouched
         val topBeforeCancel = vm.viewportState.value.topTimeMs
         composeRule.onNodeWithTag("selected_date_label").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("date_picker_cancel_button").performClick()
+        composeRule.onNodeWithTag("inline_calendar_panel").assertIsDisplayed()
+        composeRule.onNodeWithTag("calendar_dismiss_scrim").performClick()
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("inline_calendar_panel").assertDoesNotExist()
         assertEquals(topBeforeCancel, vm.viewportState.value.topTimeMs)
 
         // 2. Jump via jumpToDate to Dec 6 (simulating confirmed date pick) -> summary shows "…" while loading, then "Prospect 1h 30m"

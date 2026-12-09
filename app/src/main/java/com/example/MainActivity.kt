@@ -20,10 +20,14 @@ import com.example.data.auth.KeystoreEncryptedSessionStore
 import com.example.data.auth.OAuthManager
 import com.example.data.prefs.SharedPreferencesSpacePresentationStore
 import com.example.data.repo.DuospectRepository
+import com.example.data.tracker.AndroidActivitySignalSource
+import com.example.tracker.ActivityTrackingService
+import com.example.tracker.DuospectTrackerHolder
 import com.example.ui.AuthUiState
 import com.example.ui.DuospectViewModel
 import com.example.ui.EntrySheetState
 import com.example.ui.components.ActionManagerOverlay
+import com.example.ui.components.ActivityTrackerSheet
 import com.example.ui.components.EntryBottomSheets
 import com.example.ui.components.SearchEntriesSheet
 import com.example.ui.components.SpaceManagerOverlay
@@ -73,6 +77,9 @@ class MainActivity : ComponentActivity() {
 
                     is AuthUiState.SignedIn -> {
                         val viewportState by viewModel.viewportState.collectAsStateWithLifecycle()
+                        val trackerSnapshot by viewModel.trackerSnapshot.collectAsStateWithLifecycle()
+                        val isTrackerSheetOpen by viewModel.isTrackerSheetOpen.collectAsStateWithLifecycle()
+                        val carouselPageRequest by viewModel.carouselPageRequest.collectAsStateWithLifecycle()
                         val currentUserId = auth.profile?.id ?: auth.userId
                         val formSpaceId = (sheetState as? EntrySheetState.Form)?.form?.selectedSpaceId
                         val headerScrollState = remember {
@@ -105,8 +112,39 @@ class MainActivity : ComponentActivity() {
                             onOpenActionManager = { viewModel.openActionManager() },
                             onOpenSpaceManager = { viewModel.openSpaceManager() },
                             onSearchClick = viewModel::openEntrySearch,
+                            trackerSnapshot = trackerSnapshot,
+                            isTrackerSheetOpen = isTrackerSheetOpen,
+                            carouselPageRequest = carouselPageRequest,
+                            onOpenTrackerSheet = viewModel::openTrackerSheet,
+                            onCurrentProspectClick = { summary ->
+                                if (summary != null) {
+                                    viewModel.openEntryDetail(summary.record.spaceEntry)
+                                } else {
+                                    viewModel.requestSmoothReturnToNow()
+                                }
+                            },
                             headerScrollState = headerScrollState
                         )
+
+                        if (isTrackerSheetOpen) {
+                            ActivityTrackerSheet(
+                                snapshot = trackerSnapshot,
+                                onDismiss = viewModel::closeTrackerSheet,
+                                onStartTracking = viewModel::startActivityTracking,
+                                onFinishSession = viewModel::finishActivitySession,
+                                onOpenUsageAccessSettings = {
+                                    try {
+                                        startActivity(
+                                            AndroidActivitySignalSource.createUsageAccessSettingsIntent(
+                                                this@MainActivity
+                                            )
+                                        )
+                                    } catch (_: ActivityNotFoundException) {
+                                    }
+                                },
+                                onRecheckUsageAccess = viewModel::recheckUsageAccessPermission
+                            )
+                        }
 
                         EntryBottomSheets(
                             sheetState = sheetState,
@@ -213,13 +251,25 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        viewModel.setTrackerAppInForeground(true)
+        viewModel.recheckUsageAccessPermission()
+        viewModel.refreshActiveProspectNow()
         val data = intent?.data
         if (!isOAuthCallbackUri(data)) {
             viewModel.onResumeWithoutOAuthCallback()
         }
     }
 
+    override fun onPause() {
+        viewModel.setTrackerAppInForeground(false)
+        super.onPause()
+    }
+
     private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(ActivityTrackingService.EXTRA_OPEN_TRACKER_SHEET, false) == true) {
+            intent.removeExtra(ActivityTrackingService.EXTRA_OPEN_TRACKER_SHEET)
+            viewModel.openTrackerSheet()
+        }
         val data = intent?.data ?: return
         if (isOAuthCallbackUri(data)) {
             // Clear data so onResume does not re-process or misclassify it
@@ -275,10 +325,12 @@ private class DuospectViewModelFactory(
         )
         val repository = DuospectRepository(api)
         val spacePresentationStore = SharedPreferencesSpacePresentationStore(context.applicationContext)
+        val trackerController = DuospectTrackerHolder.get(context.applicationContext)
         return DuospectViewModel(
             oauthManager = oauthManager,
             repository = repository,
-            spacePresentationStore = spacePresentationStore
+            spacePresentationStore = spacePresentationStore,
+            trackerController = trackerController
         ) as T
     }
 }

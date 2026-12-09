@@ -8,6 +8,7 @@ import com.example.data.model.Space
 import com.example.data.model.SpaceEntry
 import com.example.data.model.SpaceLoadFailure
 import com.example.data.model.SpaceMember
+import com.example.domain.ActiveProspectSummary
 import com.example.domain.DailySummaryState
 import com.example.domain.SearchMatchResult
 import com.example.domain.SpaceBlock
@@ -188,7 +189,8 @@ data class TimelineUiState(
     val errorMessage: String? = null,
     val noticeMessage: String? = null,
     val retainedChunkCount: Int = 0,
-    val evictedChunkCount: Int = 0
+    val evictedChunkCount: Int = 0,
+    val activeProspect: ActiveProspectSummary? = null
 )
 
 data class ActionFormState(

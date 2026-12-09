@@ -30,7 +30,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.CalendarToday
 import androidx.compose.material.icons.outlined.Category
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Layers
@@ -43,8 +42,6 @@ import androidx.compose.material.icons.outlined.ZoomOut
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DatePicker
-import androidx.compose.material3.DatePickerDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -53,7 +50,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -76,11 +72,14 @@ import androidx.compose.ui.zIndex
 import com.example.R
 import com.example.data.model.Profile
 import com.example.data.model.SpaceEntry
+import com.example.domain.ActiveProspectSummary
 import com.example.domain.SpaceBlock
 import com.example.domain.SpaceDisplayMode
 import com.example.domain.TimelineRecord
+import com.example.domain.tracker.TrackerLiveSnapshot
 import com.example.ui.TimelineUiState
 import com.example.ui.TimelineViewportState
+import com.example.ui.components.AnchoredDateHeaderAndCalendar
 import com.example.ui.components.DailySummaryBar
 import com.example.ui.components.DuospectHeaderTokens
 import com.example.ui.components.DuospectIcons
@@ -96,7 +95,6 @@ import com.example.ui.theme.DuospectMotion
 import com.example.ui.theme.rememberReducedMotionEnabled
 import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.min
@@ -129,6 +127,12 @@ fun TimelineScreen(
     onOpenActionManager: () -> Unit = {},
     onOpenSpaceManager: () -> Unit = {},
     onSearchClick: () -> Unit = {},
+    trackerSnapshot: TrackerLiveSnapshot = TrackerLiveSnapshot(),
+    isTrackerSheetOpen: Boolean = false,
+    carouselPageRequest: Pair<Int, Long>? = null,
+    onOpenTrackerSheet: () -> Unit = {},
+    onCurrentProspectClick: (ActiveProspectSummary?) -> Unit = {},
+    isCarouselAccessibilityFocusedOverride: Boolean = false,
     headerScrollState: TimelineHeaderScrollState = remember {
         TimelineHeaderScrollState(viewportState.topTimeMs, viewportState.visibleDurationMs())
     },
@@ -136,14 +140,15 @@ fun TimelineScreen(
 ) {
     var showAccountSheet by remember { mutableStateOf(false) }
     var showSpaceSelectorSheet by remember { mutableStateOf(false) }
-    var showDatePicker by remember { mutableStateOf(false) }
+    var isCalendarExpanded by remember { mutableStateOf(false) }
     var showBackToNow by remember { mutableStateOf(false) }
 
     val (useBackdropBlur, backdropState) = rememberTimelineBackdropState(frostedGlassMode)
     val hasSpaces = !state.hasNoSpaces && state.spaces.isNotEmpty()
-    val currentYear = remember(nowMillisProvider()) {
-        Instant.ofEpochMilli(nowMillisProvider()).atZone(state.zoneId).toLocalDate().year
+    val todayDate = remember(nowMillisProvider(), state.zoneId) {
+        Instant.ofEpochMilli(nowMillisProvider()).atZone(state.zoneId).toLocalDate()
     }
+    val currentYear = todayDate.year
     val dateLabel = remember(state.activeDate, currentYear) {
         val base = state.activeDate.format(DATE_BUTTON_FORMAT)
         if (state.activeDate.year != currentYear) "$base, ${state.activeDate.year}" else base
@@ -154,6 +159,8 @@ fun TimelineScreen(
         color = DuospectColors.Background
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val containerMaxWidth = maxWidth
+            val containerMaxHeight = maxHeight
             val headerHeight = DuospectHeaderTokens.resolveHeaderHeight(maxHeight)
             val fadeOverlap = DuospectHeaderTokens.FadeOverlap
             Column(modifier = Modifier.fillMaxSize()) {
@@ -247,51 +254,6 @@ fun TimelineScreen(
                                     )
                                 }
 
-                                // Pinned top-right in-timeline compact rounded frosted date pill, crisp below fade
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .zIndex(2f)
-                                        .padding(top = fadeOverlap + 6.dp, end = 12.dp)
-                                ) {
-                                    FrostedPillSurface(
-                                        onClick = { showDatePicker = true },
-                                        backdropState = backdropState,
-                                        useBackdropBlur = useBackdropBlur,
-                                        shape = CircleShape,
-                                        borderColor = DuospectColors.BorderMuted.copy(alpha = 0.85f),
-                                        shadowElevation = 3.dp,
-                                        modifier = Modifier
-                                            .defaultMinSize(minHeight = 48.dp)
-                                            .semantics {
-                                                contentDescription = "Select date, currently $dateLabel"
-                                            }
-                                            .testTag("selected_date_label")
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .defaultMinSize(minHeight = 48.dp)
-                                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.CalendarToday,
-                                                contentDescription = null,
-                                                tint = DuospectColors.TextSecondary,
-                                                modifier = Modifier.size(14.dp)
-                                            )
-                                            Text(
-                                                text = dateLabel,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = DuospectColors.TextPrimary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                }
-
                                 // Floating slot just above the compact bottom controls row
                                 BackToNowFloatingPill(
                                     visible = showBackToNow,
@@ -315,7 +277,7 @@ fun TimelineScreen(
                                 modifier = Modifier
                                     .align(Alignment.TopCenter)
                                     .fillMaxWidth()
-                                    .padding(top = fadeOverlap + 58.dp)
+                                    .padding(top = fadeOverlap + 112.dp)
                                     .zIndex(2f)
                             ) {
                                 if (!state.noticeMessage.isNullOrBlank()) {
@@ -377,102 +339,39 @@ fun TimelineScreen(
                             .align(Alignment.BottomCenter)
                             .zIndex(3f)
                     )
-                }
-            }
-        }
-    }
 
-    if (showDatePicker) {
-        val initialMillis = state.activeDate.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
-        val pickerState = rememberDatePickerState(initialSelectedDateMillis = initialMillis)
-        val dateSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { showDatePicker = false },
-            sheetState = dateSheetState,
-            containerColor = DuospectColors.Surface,
-            contentColor = DuospectColors.TextPrimary
-        ) {
-            BackHandler(enabled = true) { showDatePicker = false }
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
-                    .testTag("timeline_date_picker_sheet"),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text(
-                    text = "Jump to date",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = DuospectColors.TextPrimary,
-                    modifier = Modifier.padding(horizontal = 4.dp)
-                )
-                DatePicker(
-                    state = pickerState,
-                    title = null,
-                    headline = null,
-                    showModeToggle = false,
-                    colors = DatePickerDefaults.colors(
-                        containerColor = DuospectColors.Surface,
-                        titleContentColor = DuospectColors.TextPrimary,
-                        headlineContentColor = DuospectColors.TextPrimary,
-                        weekdayContentColor = DuospectColors.TextMuted,
-                        subheadContentColor = DuospectColors.TextSecondary,
-                        yearContentColor = DuospectColors.TextPrimary,
-                        currentYearContentColor = DuospectColors.TextPrimary,
-                        selectedYearContentColor = DuospectColors.OnPrimaryFill,
-                        selectedYearContainerColor = DuospectColors.PrimaryFill,
-                        dayContentColor = DuospectColors.TextPrimary,
-                        selectedDayContentColor = DuospectColors.OnPrimaryFill,
-                        selectedDayContainerColor = DuospectColors.PrimaryFill,
-                        todayContentColor = DuospectColors.TextPrimary,
-                        todayDateBorderColor = DuospectColors.BorderStrong
-                    )
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { showDatePicker = false },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("date_picker_cancel_button"),
-                        border = BorderStroke(1.dp, DuospectColors.BorderMuted),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = DuospectColors.TextSecondary
-                        )
-                    ) {
-                        Text("Cancel")
-                    }
-                    Button(
-                        onClick = {
-                            val selectedMillis = pickerState.selectedDateMillis
-                            if (selectedMillis != null) {
-                                val chosenDate = Instant.ofEpochMilli(selectedMillis)
-                                    .atZone(ZoneOffset.UTC)
-                                    .toLocalDate()
-                                onJumpToDate(chosenDate)
-                            }
-                            showDatePicker = false
+                    // Anchored date pill, inline expanding calendar, and compact two-page Current/Activity carousel
+                    AnchoredDateHeaderAndCalendar(
+                        activeDate = state.activeDate,
+                        todayDate = todayDate,
+                        dateLabel = dateLabel,
+                        activeProspect = state.activeProspect,
+                        trackerSnapshot = trackerSnapshot,
+                        isCalendarExpanded = isCalendarExpanded,
+                        isTrackerSheetOpen = isTrackerSheetOpen,
+                        carouselPageRequest = carouselPageRequest,
+                        maxAvailableHeight = (containerMaxHeight - headerHeight + fadeOverlap).coerceAtLeast(240.dp),
+                        maxAvailableWidth = containerMaxWidth,
+                        backdropState = backdropState,
+                        useBackdropBlur = useBackdropBlur,
+                        onToggleCalendar = { isCalendarExpanded = !isCalendarExpanded },
+                        onDismissCalendar = { isCalendarExpanded = false },
+                        onSelectDate = { chosenDate ->
+                            isCalendarExpanded = false
+                            onJumpToDate(chosenDate)
                         },
+                        onCurrentProspectClick = onCurrentProspectClick,
+                        onOpenTrackerSheet = {
+                            isCalendarExpanded = false
+                            onOpenTrackerSheet()
+                        },
+                        isCarouselAccessibilityFocusedOverride = isCarouselAccessibilityFocusedOverride,
                         modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("date_picker_confirm_button"),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = DuospectColors.PrimaryFill,
-                            contentColor = DuospectColors.OnPrimaryFill
-                        )
-                    ) {
-                        Text("Go")
-                    }
+                            .fillMaxSize()
+                            .padding(top = headerHeight - fadeOverlap)
+                            .zIndex(if (isCalendarExpanded) 4f else 2f)
+                    )
                 }
-                Spacer(modifier = Modifier.height(8.dp))
             }
         }
     }
