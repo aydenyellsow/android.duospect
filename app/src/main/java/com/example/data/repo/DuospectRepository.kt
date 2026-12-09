@@ -9,10 +9,16 @@ import com.example.data.model.Profile
 import com.example.data.model.Space
 import com.example.data.model.SpaceEntry
 import com.example.data.model.SpaceLoadFailure
+import com.example.data.model.SpaceMember
 import com.example.domain.EntryValidator
+import com.example.domain.SpaceColorHelper
+import com.example.domain.SpaceColorSlot
 import com.example.domain.TimelineEngine
 import com.example.domain.TimelineRecord
 import com.example.domain.ValidatedEntryInput
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -23,7 +29,10 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 sealed interface WriteOutcome<out T> {
     data class Success<T>(val value: T) : WriteOutcome<T>
@@ -66,6 +75,11 @@ class DuospectRepository(
     private val entryChunkRefs = HashMap<String, MutableSet<Long>>()
     private var cachedSortedRecords: List<TimelineRecord>? = null
 
+    private val cachedSortedRecordsLock = Any()
+    private val readyChunkIndices = ConcurrentHashMap.newKeySet<Long>()
+    @Volatile
+    private var hasResolvedSpacesOnce = false
+
     @Volatile
     private var latestViewportCenterChunk: Long = 0L
 
@@ -74,10 +88,23 @@ class DuospectRepository(
 
     suspend fun getProfile(): Profile = api.getProfile()
 
+    fun isRangeLoadedSync(rangeStartMs: Long, rangeEndMs: Long): Boolean {
+        if (!hasResolvedSpacesOnce) return false
+        val safeEnd = max(rangeStartMs, rangeEndMs)
+        val minChunk = chunkIndexFor(rangeStartMs)
+        val maxChunk = chunkIndexFor(safeEnd)
+        for (c in minChunk..maxChunk) {
+            if (!readyChunkIndices.contains(c)) return false
+        }
+        return true
+    }
+
     suspend fun clearTimelineCache() {
         cacheMutex.withLock {
             cachedSpaces = null
+            hasResolvedSpacesOnce = false
             loadedChunks.clear()
+            readyChunkIndices.clear()
             inFlightChunks.values.forEach { it.cancel() }
             inFlightChunks.clear()
             entriesById.clear()
@@ -124,16 +151,18 @@ class DuospectRepository(
     }
 
     /**
-     * Ensures chunks intersecting [visibleStartMs - bufferMs, visibleEndMs + bufferMs] are loaded,
-     * coalescing any duplicate in-flight chunk requests, discarding stale chunks if the viewport
-     * has moved beyond retention radius, and evicting distant chunks to keep memory bounded.
+     * Ensures chunks intersecting [visibleStartMs - bufferMs, visibleEndMs + bufferMs] AND any
+     * [requiredStartMs, requiredEndMs] range (such as the active local day) are loaded,
+     * coalescing duplicate requests and protecting required chunks from eviction.
      */
     suspend fun loadWindow(
         visibleStartMs: Long,
         visibleEndMs: Long,
         bufferMs: Long = DEFAULT_BUFFER_MS,
         refreshSpaces: Boolean = false,
-        forceReloadVisible: Boolean = false
+        forceReloadVisible: Boolean = false,
+        requiredStartMs: Long? = null,
+        requiredEndMs: Long? = null
     ): WindowTimelineSnapshot = coroutineScope {
         val centerMs = visibleStartMs + (visibleEndMs - visibleStartMs) / 2L
         val centerChunk = chunkIndexFor(centerMs)
@@ -157,8 +186,10 @@ class DuospectRepository(
 
         val bufferedStart = visibleStartMs - bufferMs
         val bufferedEnd = visibleEndMs + bufferMs
-        val firstChunk = chunkIndexFor(bufferedStart)
-        val lastChunk = chunkIndexFor(bufferedEnd)
+        val effectiveStart = if (requiredStartMs != null) min(bufferedStart, requiredStartMs) else bufferedStart
+        val effectiveEnd = if (requiredEndMs != null) max(bufferedEnd, requiredEndMs) else bufferedEnd
+        val firstChunk = chunkIndexFor(effectiveStart)
+        val lastChunk = chunkIndexFor(effectiveEnd)
 
         if (forceReloadVisible) {
             cacheMutex.withLock {
@@ -198,13 +229,21 @@ class DuospectRepository(
         visibleStartMs: Long,
         visibleEndMs: Long,
         bufferMs: Long,
-        direction: Int
+        direction: Int,
+        requiredStartMs: Long? = null,
+        requiredEndMs: Long? = null
     ): WindowTimelineSnapshot? = coroutineScope {
         val spaces = cacheMutex.withLock { cachedSpaces } ?: return@coroutineScope null
         if (spaces.isEmpty()) return@coroutineScope null
 
-        val firstBuffered = chunkIndexFor(visibleStartMs - bufferMs)
-        val lastBuffered = chunkIndexFor(visibleEndMs + bufferMs)
+        val bufferedStart = visibleStartMs - bufferMs
+        val bufferedEnd = visibleEndMs + bufferMs
+        val protectedStart = if (requiredStartMs != null) min(bufferedStart, requiredStartMs) else bufferedStart
+        val protectedEnd = if (requiredEndMs != null) max(bufferedEnd, requiredEndMs) else bufferedEnd
+        val firstBuffered = chunkIndexFor(bufferedStart)
+        val lastBuffered = chunkIndexFor(bufferedEnd)
+        val protectedMin = chunkIndexFor(protectedStart)
+        val protectedMax = chunkIndexFor(protectedEnd)
 
         val targets = when {
             direction < 0 -> listOf(firstBuffered - 1)
@@ -217,8 +256,8 @@ class DuospectRepository(
                 ensureChunkLoaded(
                     chunkIdx = chunkIdx,
                     spaces = spaces,
-                    protectedMinChunk = firstBuffered,
-                    protectedMaxChunk = lastBuffered
+                    protectedMinChunk = protectedMin,
+                    protectedMaxChunk = protectedMax
                 )
             }
         }.awaitAll()
@@ -226,8 +265,8 @@ class DuospectRepository(
         cacheMutex.withLock {
             evictDistantChunksLocked(
                 centerChunk = latestViewportCenterChunk,
-                protectedMinChunk = firstBuffered,
-                protectedMaxChunk = lastBuffered
+                protectedMinChunk = protectedMin,
+                protectedMaxChunk = protectedMax
             )
             buildSnapshotLocked(spaces, visibleStartMs, visibleEndMs)
         }
@@ -240,6 +279,7 @@ class DuospectRepository(
         val fetched = api.listSpaces()
         cacheMutex.withLock {
             cachedSpaces = fetched
+            hasResolvedSpacesOnce = true
         }
         return fetched
     }
@@ -397,10 +437,16 @@ class DuospectRepository(
                 allSpacesFailed = allSpacesFailed,
                 allFailedReason = allFailedReason
             )
+            if (!allSpacesFailed) {
+                readyChunkIndices.add(chunkIdx)
+            } else {
+                readyChunkIndices.remove(chunkIdx)
+            }
         }
     }
 
     private fun removeChunkLocked(chunkIdx: Long) {
+        readyChunkIndices.remove(chunkIdx)
         val old = loadedChunks.remove(chunkIdx) ?: return
         var modified = false
         for (id in old.entryIds) {
@@ -515,6 +561,268 @@ class DuospectRepository(
             throw e
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    suspend fun loadActionsForSpaces(spaceIds: List<String>): Map<String, List<ActionItem>> = coroutineScope {
+        if (spaceIds.isEmpty()) return@coroutineScope emptyMap()
+        val semaphore = Semaphore(MAX_CONCURRENT_SPACE_READS)
+        val pairs = spaceIds.distinct().map { spaceId ->
+            async {
+                semaphore.withPermit {
+                    try {
+                        spaceId to api.listActions(spaceId)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: AuthExpiredException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            }
+        }.awaitAll()
+        buildMap {
+            for (pair in pairs) {
+                if (pair != null) {
+                    put(pair.first, pair.second)
+                }
+            }
+        }
+    }
+
+    suspend fun createAction(payload: JsonObject): WriteOutcome<ActionItem> {
+        return try {
+            WriteOutcome.Success(api.createAction(payload))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: AuthExpiredException) {
+            throw e
+        } catch (e: UncertainNetworkTimeoutException) {
+            WriteOutcome.UncertainTimeout(e.message)
+        } catch (e: Exception) {
+            WriteOutcome.Error(e.message ?: "Failed to create action.")
+        }
+    }
+
+    suspend fun updateAction(payload: JsonObject): WriteOutcome<ActionItem> {
+        return try {
+            WriteOutcome.Success(api.updateAction(payload))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: AuthExpiredException) {
+            throw e
+        } catch (e: UncertainNetworkTimeoutException) {
+            WriteOutcome.UncertainTimeout(e.message)
+        } catch (e: Exception) {
+            WriteOutcome.Error(e.message ?: "Failed to update action.")
+        }
+    }
+
+    suspend fun deleteAction(actionId: String): WriteOutcome<Unit> {
+        return try {
+            api.deleteAction(actionId)
+            WriteOutcome.Success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: AuthExpiredException) {
+            throw e
+        } catch (e: UncertainNetworkTimeoutException) {
+            WriteOutcome.UncertainTimeout(e.message)
+        } catch (e: Exception) {
+            WriteOutcome.Error(e.message ?: "Failed to delete action.")
+        }
+    }
+
+    suspend fun listSpaces(): Result<List<Space>> {
+        return try {
+            val spaces = api.listSpaces()
+            cacheMutex.withLock { cachedSpaces = spaces }
+            Result.success(spaces)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: AuthExpiredException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun getSpace(spaceId: String): Result<Space> {
+        return try {
+            Result.success(api.getSpace(spaceId))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: AuthExpiredException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun listMembers(spaceId: String): Result<List<SpaceMember>> {
+        return try {
+            Result.success(api.listMembers(spaceId))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: AuthExpiredException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun createSpace(name: String): WriteOutcome<Space> {
+        return try {
+            val created = api.createSpace(name.trim())
+            cacheMutex.withLock {
+                cachedSpaces = cachedSpaces?.let { (it + created).distinctBy { s -> s.id } }
+            }
+            WriteOutcome.Success(created)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: AuthExpiredException) {
+            throw e
+        } catch (e: UncertainNetworkTimeoutException) {
+            WriteOutcome.UncertainTimeout(e.message)
+        } catch (e: Exception) {
+            WriteOutcome.Error(e.message ?: "Failed to create space.")
+        }
+    }
+
+    suspend fun updateSpace(
+        spaceId: String,
+        name: String?,
+        spaceMd: String?,
+        colorChanges: Map<SpaceColorSlot, String?> = emptyMap()
+    ): WriteOutcome<Space> {
+        return try {
+            val updated: Space = if (colorChanges.isEmpty()) {
+                // Name/description-only edit: omit metadata entirely so server preserves it.
+                val payload = buildJsonObject {
+                    put("space_id", spaceId)
+                    if (name != null) put("name", name.trim())
+                    if (spaceMd != null) put("space_md", spaceMd)
+                }
+                api.updateSpace(payload)
+            } else {
+                // Fetch latest Space metadata before writing whole-object metadata replacement.
+                val latest = api.getSpace(spaceId)
+                if (!latest.hasMetadataField) {
+                    return WriteOutcome.Error(
+                        "Space colors are not supported by this server version yet."
+                    )
+                }
+                val mergedMetadata = SpaceColorHelper.mergeSpaceColorChanges(
+                    latestMetadata = latest.metadata,
+                    changes = colorChanges
+                )
+                val payload = buildJsonObject {
+                    put("space_id", spaceId)
+                    if (name != null) put("name", name.trim())
+                    if (spaceMd != null) put("space_md", spaceMd)
+                    put("metadata", mergedMetadata)
+                }
+                val patched = api.updateSpace(payload)
+                if (!patched.hasMetadataField ||
+                    !SpaceColorHelper.verifyColorsApplied(patched.metadata, colorChanges)
+                ) {
+                    return WriteOutcome.Error(
+                        "Server response did not confirm Space color changes."
+                    )
+                }
+                val verified = api.getSpace(spaceId)
+                if (!verified.hasMetadataField ||
+                    !SpaceColorHelper.verifyColorsApplied(verified.metadata, colorChanges)
+                ) {
+                    return WriteOutcome.Error(
+                        "Space color update could not be verified on the server."
+                    )
+                }
+                verified
+            }
+
+            cacheMutex.withLock {
+                cachedSpaces = cachedSpaces?.map { if (it.id == updated.id) updated else it }
+                if (name != null) {
+                    var renamedAny = false
+                    for ((id, rec) in entriesById.entries) {
+                        if (rec.spaceEntry.entry.space_id == updated.id &&
+                            rec.spaceEntry.spaceName != updated.name
+                        ) {
+                            entriesById[id] = rec.copy(
+                                spaceEntry = rec.spaceEntry.copy(spaceName = updated.name)
+                            )
+                            renamedAny = true
+                        }
+                    }
+                    if (renamedAny) {
+                        cachedSortedRecords = null
+                    }
+                }
+            }
+            WriteOutcome.Success(updated)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: AuthExpiredException) {
+            throw e
+        } catch (e: UncertainNetworkTimeoutException) {
+            WriteOutcome.UncertainTimeout(e.message)
+        } catch (e: Exception) {
+            WriteOutcome.Error(e.message ?: "Failed to update space.")
+        }
+    }
+
+    suspend fun joinSpace(inviteCode: String): WriteOutcome<Space> {
+        return try {
+            val joined = api.joinSpace(inviteCode.trim())
+            cacheMutex.withLock {
+                cachedSpaces = cachedSpaces?.let { (it + joined).distinctBy { s -> s.id } }
+                loadedChunks.clear()
+                readyChunkIndices.clear()
+            }
+            WriteOutcome.Success(joined)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: AuthExpiredException) {
+            throw e
+        } catch (e: UncertainNetworkTimeoutException) {
+            WriteOutcome.UncertainTimeout(e.message)
+        } catch (e: Exception) {
+            WriteOutcome.Error(e.message ?: "Failed to join space.")
+        }
+    }
+
+    suspend fun leaveSpace(spaceId: String): WriteOutcome<Unit> {
+        return try {
+            api.leaveSpace(spaceId)
+            cacheMutex.withLock {
+                cachedSpaces = cachedSpaces?.filterNot { it.id == spaceId }
+                val toRemove = entriesById.values
+                    .filter { it.spaceEntry.entry.space_id == spaceId }
+                    .map { it.spaceEntry.entry.id }
+                for (id in toRemove) {
+                    entriesById.remove(id)
+                    entryChunkRefs.remove(id)
+                }
+                for ((chunkIdx, chunk) in loadedChunks) {
+                    val remainingIds = chunk.entryIds.filterNot { it in toRemove }.toSet()
+                    loadedChunks[chunkIdx] = chunk.copy(
+                        entryIds = remainingIds,
+                        failures = chunk.failures.filterNot { it.spaceId == spaceId }
+                    )
+                }
+                cachedSortedRecords = null
+            }
+            WriteOutcome.Success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: AuthExpiredException) {
+            throw e
+        } catch (e: UncertainNetworkTimeoutException) {
+            WriteOutcome.UncertainTimeout(e.message)
+        } catch (e: Exception) {
+            WriteOutcome.Error(e.message ?: "Failed to leave space.")
         }
     }
 

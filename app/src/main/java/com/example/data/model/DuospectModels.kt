@@ -40,9 +40,13 @@ data class Space(
     val name: String,
     val invite_code: String? = null,
     val space_md: String = "",
+    val metadata: JsonObject? = null,
     val created_at: String = "",
     val updated_at: String = ""
-)
+) {
+    val hasMetadataField: Boolean
+        get() = metadata != null
+}
 
 @Serializable
 data class ActionItem(
@@ -75,7 +79,21 @@ data class EntryItem(
 )
 
 @Serializable
+data class SpaceMember(
+    val user_id: String,
+    val display_name: String,
+    val joined_at: String = ""
+)
+
+@Serializable
 data class DeleteEntryResponse(
+    val success: Boolean = false,
+    val message: String = "",
+    val id: String = ""
+)
+
+@Serializable
+data class OperationSuccessResponse(
     val success: Boolean = false,
     val message: String = "",
     val id: String = ""

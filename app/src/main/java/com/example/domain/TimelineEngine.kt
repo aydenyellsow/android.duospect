@@ -28,6 +28,16 @@ data class PlacedTimelineEntry(
     val columnCount: Int
 )
 
+data class PlacedTimelineItem(
+    val item: TimelineDisplayItem,
+    val leftFraction: Float,
+    val rightFraction: Float,
+    val drawnStartMs: Long,
+    val drawnEndMs: Long,
+    val columnIndex: Int,
+    val columnCount: Int
+)
+
 data class TimelineCardRect(
     val left: Float,
     val top: Float,
@@ -42,9 +52,18 @@ data class TimelineLayoutResult(
     val entries: List<PlacedTimelineEntry> = emptyList()
 )
 
+data class UnifiedTimelineLayoutResult(
+    val items: List<PlacedTimelineItem> = emptyList()
+)
+
 sealed interface TimelineHitTarget {
     data class SingleEntry(val placed: PlacedTimelineEntry) : TimelineHitTarget
     data class AmbiguousCandidates(val candidates: List<PlacedTimelineEntry>) : TimelineHitTarget
+}
+
+sealed interface DisplayHitTarget {
+    data class SingleItem(val placed: PlacedTimelineItem) : DisplayHitTarget
+    data class AmbiguousItems(val candidates: List<PlacedTimelineItem>) : DisplayHitTarget
 }
 
 object TimelineCoordinateMath {
@@ -83,6 +102,18 @@ object TimelineCoordinateMath {
      * Keeping prevAnchorY at currAnchorY pins the timestamp under the gesture midpoint
      * while simultaneously tracking vertical pan.
      */
+    fun zoomAndPanTopTimeMsExact(
+        oldTopTimeMs: Double,
+        oldPxPerMs: Double,
+        newPxPerMs: Double,
+        prevAnchorY: Float,
+        currAnchorY: Float
+    ): Double {
+        if (oldPxPerMs <= 0.0 || newPxPerMs <= 0.0) return oldTopTimeMs
+        val timeAtPrevAnchor = oldTopTimeMs + (prevAnchorY.toDouble() / oldPxPerMs)
+        return timeAtPrevAnchor - (currAnchorY.toDouble() / newPxPerMs)
+    }
+
     fun zoomAndPanTopTimeMs(
         oldTopTimeMs: Long,
         oldPxPerMs: Double,
@@ -90,10 +121,13 @@ object TimelineCoordinateMath {
         prevAnchorY: Float,
         currAnchorY: Float
     ): Long {
-        if (oldPxPerMs <= 0.0 || newPxPerMs <= 0.0) return oldTopTimeMs
-        val timeAtPrevAnchor = oldTopTimeMs.toDouble() + (prevAnchorY.toDouble() / oldPxPerMs)
-        val newTop = timeAtPrevAnchor - (currAnchorY.toDouble() / newPxPerMs)
-        return newTop.roundToLong()
+        return zoomAndPanTopTimeMsExact(
+            oldTopTimeMs = oldTopTimeMs.toDouble(),
+            oldPxPerMs = oldPxPerMs,
+            newPxPerMs = newPxPerMs,
+            prevAnchorY = prevAnchorY,
+            currAnchorY = currAnchorY
+        ).roundToLong()
     }
 
     fun visibleEndTimeMs(
@@ -194,12 +228,57 @@ object TimelineEngine {
         topTimeMs: Long,
         pxPerMs: Double
     ): TimelineCardRect {
-        val rawSliceW = max(0f, (placed.rightFraction - placed.leftFraction) * laneAreaWidthPx)
+        return computeCardRect(
+            leftFraction = placed.leftFraction,
+            rightFraction = placed.rightFraction,
+            drawnStartMs = placed.drawnStartMs,
+            drawnEndMs = placed.drawnEndMs,
+            rulerWidthPx = rulerWidthPx,
+            laneAreaWidthPx = laneAreaWidthPx,
+            cardHorizontalGapPx = cardHorizontalGapPx,
+            topTimeMs = topTimeMs,
+            pxPerMs = pxPerMs
+        )
+    }
+
+    fun computeCardRect(
+        placed: PlacedTimelineItem,
+        rulerWidthPx: Float,
+        laneAreaWidthPx: Float,
+        cardHorizontalGapPx: Float,
+        topTimeMs: Long,
+        pxPerMs: Double
+    ): TimelineCardRect {
+        return computeCardRect(
+            leftFraction = placed.leftFraction,
+            rightFraction = placed.rightFraction,
+            drawnStartMs = placed.drawnStartMs,
+            drawnEndMs = placed.drawnEndMs,
+            rulerWidthPx = rulerWidthPx,
+            laneAreaWidthPx = laneAreaWidthPx,
+            cardHorizontalGapPx = cardHorizontalGapPx,
+            topTimeMs = topTimeMs,
+            pxPerMs = pxPerMs
+        )
+    }
+
+    private fun computeCardRect(
+        leftFraction: Float,
+        rightFraction: Float,
+        drawnStartMs: Long,
+        drawnEndMs: Long,
+        rulerWidthPx: Float,
+        laneAreaWidthPx: Float,
+        cardHorizontalGapPx: Float,
+        topTimeMs: Long,
+        pxPerMs: Double
+    ): TimelineCardRect {
+        val rawSliceW = max(0f, (rightFraction - leftFraction) * laneAreaWidthPx)
         val gap = min(cardHorizontalGapPx, rawSliceW * 0.15f)
-        val left = rulerWidthPx + placed.leftFraction * laneAreaWidthPx + gap
-        val right = max(left + 2f, rulerWidthPx + placed.rightFraction * laneAreaWidthPx - gap)
-        val top = TimelineCoordinateMath.timeToY(placed.drawnStartMs, topTimeMs, pxPerMs)
-        val bottom = TimelineCoordinateMath.timeToY(placed.drawnEndMs, topTimeMs, pxPerMs)
+        val left = rulerWidthPx + leftFraction * laneAreaWidthPx + gap
+        val right = max(left + 2f, rulerWidthPx + rightFraction * laneAreaWidthPx - gap)
+        val top = TimelineCoordinateMath.timeToY(drawnStartMs, topTimeMs, pxPerMs)
+        val bottom = TimelineCoordinateMath.timeToY(drawnEndMs, topTimeMs, pxPerMs)
         return TimelineCardRect(
             left = left,
             top = top,
@@ -209,36 +288,31 @@ object TimelineEngine {
     }
 
     /**
-     * Resolves visual-rectangle collisions for [sortedRecords] at the current scale:
-     * - Every entry is laid out and drawn individually (never collapsed into a group card).
-     * - Every entry's top is anchored at its exact startMs.
-     * - Drawn interval is [startMs, max(endMs, startMs + minDrawnDurationMs)).
-     * - Connected visual-overlap clusters share [0f, 1f] width cleanly:
-     *   long entries settle into stable leftmost columns, while shorter entries
-     *   share remaining horizontal space according to local sub-interval collisions.
+     * Resolves visual-rectangle collisions for unified [TimelineDisplayItem]s (entries + Space blocks)
+     * using exact startMs anchors and minimum visual height as strictly a drawing rule.
      */
-    fun layoutVisualTimeline(
-        sortedRecords: List<TimelineRecord>,
+    fun layoutDisplayItems(
+        displayItems: List<TimelineDisplayItem>,
         pxPerMs: Double,
         minCardHeightPx: Float,
         alreadySorted: Boolean = true
-    ): TimelineLayoutResult {
-        if (sortedRecords.isEmpty() || pxPerMs <= 0.0) return TimelineLayoutResult()
+    ): UnifiedTimelineLayoutResult {
+        if (displayItems.isEmpty() || pxPerMs <= 0.0) return UnifiedTimelineLayoutResult()
 
         val minDrawnDurationMs = ceil(minCardHeightPx.toDouble() / pxPerMs).toLong().coerceAtLeast(1L)
-        val ordered = if (alreadySorted) sortedRecords else sortedRecords.sortedWith(RECORD_COMPARATOR)
-        val rawItems = ordered.map { rec ->
+        val ordered = if (alreadySorted) displayItems else displayItems.sortedWith(SpaceBlockEngine.DISPLAY_ITEM_COMPARATOR)
+        val rawItems = ordered.map { item ->
             VisualNode(
-                id = rec.spaceEntry.entry.id,
-                record = rec,
-                startMs = rec.startMs,
-                realEndMs = rec.endMs,
-                drawnEndMs = max(rec.endMs, rec.startMs + minDrawnDurationMs)
+                id = item.id,
+                item = item,
+                startMs = item.startMs,
+                realEndMs = item.endMs,
+                drawnEndMs = max(item.endMs, item.startMs + minDrawnDurationMs)
             )
         }
 
         val clusters = splitIntoVisualClusters(rawItems)
-        val out = ArrayList<PlacedTimelineEntry>(ordered.size)
+        val out = ArrayList<PlacedTimelineItem>(ordered.size)
 
         for (cluster in clusters) {
             val allocated = ArrayList<AllocatedVisualNode>(cluster.size)
@@ -252,8 +326,8 @@ object TimelineEngine {
             for (placed in allocated) {
                 val node = placed.node
                 out.add(
-                    PlacedTimelineEntry(
-                        record = node.record,
+                    PlacedTimelineItem(
+                        item = node.item,
                         leftFraction = placed.leftFraction,
                         rightFraction = placed.rightFraction,
                         drawnStartMs = node.startMs,
@@ -265,12 +339,52 @@ object TimelineEngine {
             }
         }
 
-        return TimelineLayoutResult(entries = out)
+        out.sortWith(
+            compareBy<PlacedTimelineItem>(
+                { it.drawnStartMs },
+                { it.leftFraction },
+                { it.item.id }
+            )
+        )
+        return UnifiedTimelineLayoutResult(items = out)
+    }
+
+    /**
+     * Resolves visual-rectangle collisions for [sortedRecords] at the current scale.
+     */
+    fun layoutVisualTimeline(
+        sortedRecords: List<TimelineRecord>,
+        pxPerMs: Double,
+        minCardHeightPx: Float,
+        alreadySorted: Boolean = true
+    ): TimelineLayoutResult {
+        if (sortedRecords.isEmpty() || pxPerMs <= 0.0) return TimelineLayoutResult()
+        val ordered = if (alreadySorted) sortedRecords else sortedRecords.sortedWith(RECORD_COMPARATOR)
+        val unified = layoutDisplayItems(
+            displayItems = ordered.map { TimelineDisplayItem.Entry(it) },
+            pxPerMs = pxPerMs,
+            minCardHeightPx = minCardHeightPx,
+            alreadySorted = true
+        )
+        return TimelineLayoutResult(
+            entries = unified.items.mapNotNull { placed ->
+                val entryItem = placed.item as? TimelineDisplayItem.Entry ?: return@mapNotNull null
+                PlacedTimelineEntry(
+                    record = entryItem.record,
+                    leftFraction = placed.leftFraction,
+                    rightFraction = placed.rightFraction,
+                    drawnStartMs = placed.drawnStartMs,
+                    drawnEndMs = placed.drawnEndMs,
+                    columnIndex = placed.columnIndex,
+                    columnCount = placed.columnCount
+                )
+            }
+        )
     }
 
     private data class VisualNode(
         val id: String,
-        val record: TimelineRecord,
+        val item: TimelineDisplayItem,
         val startMs: Long,
         val realEndMs: Long,
         val drawnEndMs: Long
@@ -460,23 +574,14 @@ object TimelineEngine {
         return peak
     }
 
-    private data class CandidateHit(
-        val placed: PlacedTimelineEntry,
+    private data class CandidateDisplayHit(
+        val placed: PlacedTimelineItem,
         val rect: TimelineCardRect,
         val distSq: Float
     )
 
-    /**
-     * Hit-tests rendered cards using the exact visible geometry:
-     * 1) Checks actual drawn card bounds first. If a tap lands clearly inside one card,
-     *    opens that entry directly even if neighboring expanded touch targets overlap the spot.
-     * 2) Only when the tap misses clear single-card bounds (or lands on an ultra-narrow sliver
-     *    with multiple nearby targets) checks expanded touch targets to either select the sole
-     *    plausible entry or return [TimelineHitTarget.AmbiguousCandidates] containing only those
-     *    plausible candidates.
-     */
-    fun hitTestVisualTimeline(
-        layout: TimelineLayoutResult,
+    fun hitTestDisplayItems(
+        layout: UnifiedTimelineLayoutResult,
         tapX: Float,
         tapY: Float,
         rulerWidthPx: Float,
@@ -485,15 +590,15 @@ object TimelineEngine {
         topTimeMs: Long,
         pxPerMs: Double,
         minTouchPx: Float,
-        minClearDirectPx: Float = minTouchPx * 0.25f, // 12dp when minTouchPx = 48dp
-        ambiguitySlackPx: Float = minTouchPx * 0.167f // 8dp slack among expanded hits
-    ): TimelineHitTarget? {
-        if (pxPerMs <= 0.0 || laneAreaWidthPx <= 0f || layout.entries.isEmpty()) return null
+        minClearDirectPx: Float = minTouchPx * 0.25f,
+        ambiguitySlackPx: Float = minTouchPx * 0.167f
+    ): DisplayHitTarget? {
+        if (pxPerMs <= 0.0 || laneAreaWidthPx <= 0f || layout.items.isEmpty()) return null
 
-        val directHits = ArrayList<CandidateHit>(2)
-        val expandedHits = ArrayList<CandidateHit>(6)
+        val directHits = ArrayList<CandidateDisplayHit>(2)
+        val expandedHits = ArrayList<CandidateDisplayHit>(6)
 
-        for (placed in layout.entries) {
+        for (placed in layout.items) {
             val rect = computeCardRect(
                 placed = placed,
                 rulerWidthPx = rulerWidthPx,
@@ -505,8 +610,8 @@ object TimelineEngine {
 
             val isDirect = tapX in rect.left..rect.right && tapY in rect.top..rect.bottom
             if (isDirect) {
-                directHits.add(CandidateHit(placed, rect, distSq = 0f))
-                expandedHits.add(CandidateHit(placed, rect, distSq = 0f))
+                directHits.add(CandidateDisplayHit(placed, rect, distSq = 0f))
+                expandedHits.add(CandidateDisplayHit(placed, rect, distSq = 0f))
                 continue
             }
 
@@ -525,49 +630,126 @@ object TimelineEngine {
                     tapY > rect.bottom -> tapY - rect.bottom
                     else -> 0f
                 }
-                expandedHits.add(CandidateHit(placed, rect, distSq = dx * dx + dy * dy))
+                expandedHits.add(CandidateDisplayHit(placed, rect, distSq = dx * dx + dy * dy))
             }
         }
 
-        // Step 1: Visible card bounds check
         if (directHits.size == 1) {
             val direct = directHits[0]
             val clearlyTappable = direct.rect.width >= minClearDirectPx && direct.rect.height >= minClearDirectPx
             if (clearlyTappable || expandedHits.size <= 1) {
-                return TimelineHitTarget.SingleEntry(direct.placed)
+                return DisplayHitTarget.SingleItem(direct.placed)
             }
-            // Ultra-narrow micro-sliver (< minClearDirectPx wide): check if neighbors are right under fingertip
             val nearby = expandedHits.filter { sqrt(it.distSq) <= minClearDirectPx }
             return if (nearby.size >= 2) {
-                TimelineHitTarget.AmbiguousCandidates(
-                    nearby.map { it.placed }.sortedWith(PLACED_COMPARATOR)
+                DisplayHitTarget.AmbiguousItems(
+                    nearby.map { it.placed }.sortedWith(PLACED_ITEM_COMPARATOR)
                 )
             } else {
-                TimelineHitTarget.SingleEntry(direct.placed)
+                DisplayHitTarget.SingleItem(direct.placed)
             }
         }
 
         if (directHits.size >= 2) {
-            return TimelineHitTarget.AmbiguousCandidates(
-                directHits.map { it.placed }.sortedWith(PLACED_COMPARATOR)
+            return DisplayHitTarget.AmbiguousItems(
+                directHits.map { it.placed }.sortedWith(PLACED_ITEM_COMPARATOR)
             )
         }
 
-        // Step 2: Outside visible card bounds -> check expanded touch targets
         if (expandedHits.isEmpty()) return null
-        if (expandedHits.size == 1) return TimelineHitTarget.SingleEntry(expandedHits[0].placed)
+        if (expandedHits.size == 1) return DisplayHitTarget.SingleItem(expandedHits[0].placed)
 
         val minDist = sqrt(expandedHits.minOf { it.distSq })
         val plausibleThreshold = minDist + ambiguitySlackPx
         val plausible = expandedHits.filter { sqrt(it.distSq) <= plausibleThreshold }
 
         return if (plausible.size >= 2) {
-            TimelineHitTarget.AmbiguousCandidates(
-                plausible.map { it.placed }.sortedWith(PLACED_COMPARATOR)
+            DisplayHitTarget.AmbiguousItems(
+                plausible.map { it.placed }.sortedWith(PLACED_ITEM_COMPARATOR)
             )
         } else {
             val closest = expandedHits.minBy { it.distSq }
-            TimelineHitTarget.SingleEntry(closest.placed)
+            DisplayHitTarget.SingleItem(closest.placed)
+        }
+    }
+
+    /**
+     * Hit-tests rendered entry cards using the exact visible geometry.
+     */
+    fun hitTestVisualTimeline(
+        layout: TimelineLayoutResult,
+        tapX: Float,
+        tapY: Float,
+        rulerWidthPx: Float,
+        laneAreaWidthPx: Float,
+        cardHorizontalGapPx: Float,
+        topTimeMs: Long,
+        pxPerMs: Double,
+        minTouchPx: Float,
+        minClearDirectPx: Float = minTouchPx * 0.25f, // 12dp when minTouchPx = 48dp
+        ambiguitySlackPx: Float = minTouchPx * 0.167f // 8dp slack among expanded hits
+    ): TimelineHitTarget? {
+        val unified = UnifiedTimelineLayoutResult(
+            items = layout.entries.map {
+                PlacedTimelineItem(
+                    item = TimelineDisplayItem.Entry(it.record),
+                    leftFraction = it.leftFraction,
+                    rightFraction = it.rightFraction,
+                    drawnStartMs = it.drawnStartMs,
+                    drawnEndMs = it.drawnEndMs,
+                    columnIndex = it.columnIndex,
+                    columnCount = it.columnCount
+                )
+            }
+        )
+        return when (
+            val hit = hitTestDisplayItems(
+                layout = unified,
+                tapX = tapX,
+                tapY = tapY,
+                rulerWidthPx = rulerWidthPx,
+                laneAreaWidthPx = laneAreaWidthPx,
+                cardHorizontalGapPx = cardHorizontalGapPx,
+                topTimeMs = topTimeMs,
+                pxPerMs = pxPerMs,
+                minTouchPx = minTouchPx,
+                minClearDirectPx = minClearDirectPx,
+                ambiguitySlackPx = ambiguitySlackPx
+            )
+        ) {
+            is DisplayHitTarget.SingleItem -> {
+                val entry = hit.placed.item as? TimelineDisplayItem.Entry ?: return null
+                TimelineHitTarget.SingleEntry(
+                    PlacedTimelineEntry(
+                        record = entry.record,
+                        leftFraction = hit.placed.leftFraction,
+                        rightFraction = hit.placed.rightFraction,
+                        drawnStartMs = hit.placed.drawnStartMs,
+                        drawnEndMs = hit.placed.drawnEndMs,
+                        columnIndex = hit.placed.columnIndex,
+                        columnCount = hit.placed.columnCount
+                    )
+                )
+            }
+
+            is DisplayHitTarget.AmbiguousItems -> {
+                TimelineHitTarget.AmbiguousCandidates(
+                    hit.candidates.mapNotNull { placed ->
+                        val entry = placed.item as? TimelineDisplayItem.Entry ?: return@mapNotNull null
+                        PlacedTimelineEntry(
+                            record = entry.record,
+                            leftFraction = placed.leftFraction,
+                            rightFraction = placed.rightFraction,
+                            drawnStartMs = placed.drawnStartMs,
+                            drawnEndMs = placed.drawnEndMs,
+                            columnIndex = placed.columnIndex,
+                            columnCount = placed.columnCount
+                        )
+                    }
+                )
+            }
+
+            null -> null
         }
     }
 
@@ -590,11 +772,11 @@ object TimelineEngine {
         { it.spaceEntry.entry.id }
     )
 
-    private val PLACED_COMPARATOR = compareBy<PlacedTimelineEntry>(
-        { it.record.startMs },
-        { -(it.record.endMs - it.record.startMs) },
+    private val PLACED_ITEM_COMPARATOR = compareBy<PlacedTimelineItem>(
+        { it.item.startMs },
+        { -(it.item.endMs - it.item.startMs) },
         { it.leftFraction },
-        { it.record.spaceEntry.entry.id }
+        { it.item.id }
     )
 
     private val VISUAL_NODE_COMPARATOR = compareBy<VisualNode>(

@@ -11,11 +11,16 @@ import com.example.data.model.EntryMode
 import com.example.data.repo.DuospectRepository
 import com.example.data.repo.WindowTimelineSnapshot
 import com.example.data.repo.WriteOutcome
+import com.example.domain.SpaceColorSlot
 import com.example.domain.ValidatedEntryInput
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -272,5 +277,210 @@ class DuospectRepositoryAndApiTest {
         )
 
         oauthManager.getValidAccessToken(forceRefresh = false)
+    }
+
+    @Test
+    fun `action and space endpoints encode requests cleanly and leaveSpace evicts space entries`() = runTest {
+        val requests = mutableListOf<Triple<String, String, String>>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val method = request.method.orEmpty()
+                val path = request.path.orEmpty()
+                val body = request.body.readUtf8()
+                requests.add(Triple(method, path, body))
+                return when {
+                    path == "/api/actions" && method == "POST" -> MockResponse().setBody(
+                        """{"id":"a-cyc","space_id":"s1","name":"Cycling","unit":"km","action_md":"Road","metadata":{"color":"#64A8FF"}}"""
+                    )
+                    path == "/api/actions" && method == "PATCH" -> MockResponse().setBody(
+                        """{"id":"a-cyc","space_id":"s1","name":"Cycling","unit":"km","action_md":"Road","metadata":{"color":"#34D399","extra":1}}"""
+                    )
+                    path == "/api/actions" && method == "DELETE" -> MockResponse().setResponseCode(409)
+                        .setBody("""{"error":"Cannot delete action while entries still reference it."}""")
+                    path == "/api/spaces" && method == "GET" -> MockResponse().setBody(
+                        """[{"id":"s1","name":"Life","invite_code":"ABCD1234"}]"""
+                    )
+                    path == "/api/spaces?space_id=s1" && method == "GET" -> MockResponse().setBody(
+                        """{"id":"s1","name":"Life","space_md":"Daily notes","invite_code":"ABCD1234"}"""
+                    )
+                    path == "/api/members?space_id=s1" && method == "GET" -> MockResponse().setBody(
+                        """[{"user_id":"user-1","display_name":"Alex","joined_at":"2026-12-01T00:00:00Z"}]"""
+                    )
+                    path.startsWith("/api/entries") && method == "GET" -> MockResponse().setBody(
+                        """[{"id":"e1","space_id":"s1","action_id":"a-cyc","created_by":"user-1","mode":"retrospect","label":"Ride","value":12,"start_time":"2026-12-07T10:00:00Z","end_time":"2026-12-07T10:45:00Z"}]"""
+                    )
+                    path == "/api/spaces/join" && method == "POST" -> MockResponse().setBody(
+                        """{"id":"s2","name":"Partner","invite_code":"WXYZ9876"}"""
+                    )
+                    path == "/api/spaces/leave" && method == "POST" -> MockResponse().setBody(
+                        """{"success":true}"""
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val startMs = Instant.parse("2026-12-07T08:00:00Z").toEpochMilli()
+        val endMs = Instant.parse("2026-12-07T14:00:00Z").toEpochMilli()
+        val snap = repository.loadWindow(startMs, endMs, bufferMs = 0L, refreshSpaces = true) as WindowTimelineSnapshot.Ready
+        assertEquals(1, snap.records.size)
+
+        val created = repository.createAction(
+            kotlinx.serialization.json.buildJsonObject {
+                put("space_id", kotlinx.serialization.json.JsonPrimitive("s1"))
+                put("name", kotlinx.serialization.json.JsonPrimitive("Cycling"))
+            }
+        )
+        assertTrue(created is WriteOutcome.Success)
+        assertEquals("Cycling", (created as WriteOutcome.Success).value.name)
+
+        val updated = repository.updateAction(
+            kotlinx.serialization.json.buildJsonObject {
+                put("action_id", kotlinx.serialization.json.JsonPrimitive("a-cyc"))
+            }
+        )
+        assertTrue(updated is WriteOutcome.Success)
+
+        val delBlocked = repository.deleteAction("a-cyc")
+        assertTrue(delBlocked is WriteOutcome.Error)
+        assertTrue((delBlocked as WriteOutcome.Error).message.contains("Cannot delete action"))
+        val deleteReq = requests.first { it.first == "DELETE" && it.second == "/api/actions" }
+        assertTrue(deleteReq.third.contains(""""action_id":"a-cyc""""))
+
+        val spaceDetail = repository.getSpace("s1").getOrThrow()
+        assertEquals("Daily notes", spaceDetail.space_md)
+        val members = repository.listMembers("s1").getOrThrow()
+        assertEquals(1, members.size)
+
+        val joined = repository.joinSpace(" WXYZ9876 ")
+        assertTrue(joined is WriteOutcome.Success)
+
+        val left = repository.leaveSpace("s1")
+        assertTrue(left is WriteOutcome.Success)
+        val snapAfterLeave = repository.currentSnapshot(startMs, endMs)
+        assertTrue(snapAfterLeave is WindowTimelineSnapshot.Ready)
+        assertTrue((snapAfterLeave as WindowTimelineSnapshot.Ready).records.none { it.spaceEntry.entry.space_id == "s1" })
+    }
+
+    @Test
+    fun `updateSpace uses whole-object metadata replacement for colors, omits metadata on name edits, and verifies via fresh read`() = runTest {
+        var serverMetadataJson =
+            """{"owner_note":"keep","colors":{"primary":"#64A8FF","extra":"preserve"}}"""
+        var serverName = "Personal"
+        var serverMd = "Original md"
+        val patchBodies = mutableListOf<JsonObject>()
+        val getSpaceCount = AtomicInteger(0)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                val method = request.method.orEmpty()
+                return when {
+                    path == "/api/spaces?space_id=s1" && method == "GET" -> {
+                        getSpaceCount.incrementAndGet()
+                        MockResponse().setBody(
+                            """{"id":"s1","name":"$serverName","space_md":"$serverMd","invite_code":"CODE1","metadata":$serverMetadataJson}"""
+                        )
+                    }
+                    path == "/api/spaces" && method == "PATCH" -> {
+                        val bodyJson = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+                        patchBodies.add(bodyJson)
+                        bodyJson["name"]?.jsonPrimitive?.content?.let { serverName = it }
+                        bodyJson["space_md"]?.jsonPrimitive?.content?.let { serverMd = it }
+                        bodyJson["metadata"]?.jsonObject?.let { serverMetadataJson = it.toString() }
+                        MockResponse().setBody(
+                            """{"id":"s1","name":"$serverName","space_md":"$serverMd","invite_code":"CODE1","metadata":$serverMetadataJson}"""
+                        )
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        // 1) Name-only / description-only edit MUST omit "metadata" completely
+        val nameOnly = repository.updateSpace(
+            spaceId = "s1",
+            name = "Personal Renamed",
+            spaceMd = null,
+            colorChanges = emptyMap()
+        )
+        assertTrue(nameOnly is WriteOutcome.Success)
+        assertEquals(1, patchBodies.size)
+        assertTrue(!patchBodies[0].containsKey("metadata"))
+        assertEquals(0, getSpaceCount.get())
+
+        // 2) Single-slot color edit fetches latest Space, preserves sibling + unknown + top-level keys, and does fresh read
+        val colorOutcome = repository.updateSpace(
+            spaceId = "s1",
+            name = null,
+            spaceMd = null,
+            colorChanges = mapOf(SpaceColorSlot.PROSPECT to "#34D399")
+        )
+        assertTrue(colorOutcome is WriteOutcome.Success)
+        assertEquals(2, getSpaceCount.get()) // initial fetch + fresh read verification
+        assertEquals(2, patchBodies.size)
+        val sentMeta = patchBodies[1]["metadata"]!!.jsonObject
+        assertEquals(JsonPrimitive("keep"), sentMeta["owner_note"])
+        val sentColors = sentMeta["colors"]!!.jsonObject
+        assertEquals(JsonPrimitive("#64A8FF"), sentColors["primary"])
+        assertEquals(JsonPrimitive("#34D399"), sentColors["prospect"])
+        assertEquals(JsonPrimitive("preserve"), sentColors["extra"])
+
+        val persisted = (colorOutcome as WriteOutcome.Success).value
+        assertEquals("#64A8FF", persisted.metadata?.get("colors")?.jsonObject?.get("primary")?.jsonPrimitive?.content)
+        assertEquals("#34D399", persisted.metadata?.get("colors")?.jsonObject?.get("prospect")?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `older server omitting metadata allows timeline load and name edit but refuses Space color save`() = runTest {
+        val patchCalls = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                val method = request.method.orEmpty()
+                return when {
+                    path == "/api/spaces" && method == "GET" -> MockResponse().setBody(
+                        """[{"id":"s1","name":"Legacy Space","invite_code":"OLD1"}]"""
+                    )
+                    path == "/api/spaces?space_id=s1" && method == "GET" -> MockResponse().setBody(
+                        """{"id":"s1","name":"Legacy Space","space_md":"Desc","invite_code":"OLD1"}"""
+                    )
+                    path.startsWith("/api/entries") && method == "GET" -> MockResponse().setBody("[]")
+                    path == "/api/spaces" && method == "PATCH" -> {
+                        patchCalls.incrementAndGet()
+                        MockResponse().setBody(
+                            """{"id":"s1","name":"Renamed Legacy","space_md":"Desc","invite_code":"OLD1"}"""
+                        )
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val startMs = Instant.parse("2026-12-07T08:00:00Z").toEpochMilli()
+        val endMs = Instant.parse("2026-12-07T14:00:00Z").toEpochMilli()
+        val snap = repository.loadWindow(startMs, endMs, bufferMs = 0L, refreshSpaces = true)
+        assertTrue(snap is WindowTimelineSnapshot.Ready)
+        assertEquals(false, (snap as WindowTimelineSnapshot.Ready).spaces.single().hasMetadataField)
+
+        // Attempting to save a Space color on an older server MUST fail without PATCHing or reporting success
+        val colorSave = repository.updateSpace(
+            spaceId = "s1",
+            name = null,
+            spaceMd = null,
+            colorChanges = mapOf(SpaceColorSlot.PRIMARY to "#64A8FF")
+        )
+        assertTrue(colorSave is WriteOutcome.Error)
+        assertEquals(0, patchCalls.get())
+
+        // Name-only edit still succeeds on older server
+        val nameSave = repository.updateSpace(
+            spaceId = "s1",
+            name = "Renamed Legacy",
+            spaceMd = null,
+            colorChanges = emptyMap()
+        )
+        assertTrue(nameSave is WriteOutcome.Success)
+        assertEquals(1, patchCalls.get())
     }
 }

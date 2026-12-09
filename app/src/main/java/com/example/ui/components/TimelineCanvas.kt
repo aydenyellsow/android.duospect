@@ -2,7 +2,9 @@ package com.example.ui.components
 
 import android.util.LruCache
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.exponentialDecay
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -25,20 +27,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
@@ -61,17 +70,22 @@ import androidx.compose.ui.unit.sp
 import com.example.data.model.EntryMode
 import com.example.data.model.SpaceEntry
 import com.example.data.repo.DuospectRepository
-import com.example.domain.PlacedTimelineEntry
+import com.example.domain.ActionColorHelper
+import com.example.domain.DisplayHitTarget
+import com.example.domain.SpaceBlock
+import com.example.domain.SpaceBlockEngine
 import com.example.domain.TimelineCoordinateMath
+import com.example.domain.TimelineDisplayItem
 import com.example.domain.TimelineEngine
-import com.example.domain.TimelineHitTarget
-import com.example.domain.TimelineLayoutResult
 import com.example.domain.TimelineRecord
+import com.example.domain.TimelineTraceCounters
+import com.example.domain.UnifiedTimelineLayoutResult
 import com.example.ui.DuospectViewModel
 import com.example.ui.TimelineViewportState
 import com.example.ui.theme.DuospectColors
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.PlusJakartaSansFamily
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -96,57 +110,135 @@ private val TIME_HH_MM: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm",
 private val TIME_HH_MM_SS: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
 private val MIDNIGHT_DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d", Locale.getDefault())
 
+private val BLOCK_FILL_COLOR = Color(0xFF1F2026)
+private val BLOCK_BORDER_COLOR = Color(0xFF8A8A96)
+private val BLOCK_BADGE_COLOR = DuospectColors.BorderContrast
+
 private data class TitleCacheKey(
     val text: String,
     val maxWidthPx: Int,
     val styleBucket: Int
 )
 
+private data class CachedMajorTick(
+    val epochMs: Long,
+    val isMidnight: Boolean,
+    val label: String,
+    val midnightBadge: String?
+)
+
+private class MajorTickCache {
+    private var cachedZoneId: ZoneId? = null
+    private var cachedIntervalSec: Long = -1L
+    private var bufferStartMs: Long = Long.MAX_VALUE
+    private var bufferEndMs: Long = Long.MIN_VALUE
+    private var cachedTicks: List<CachedMajorTick> = emptyList()
+
+    fun getTicks(
+        zoneId: ZoneId,
+        tickIntervalSec: Long,
+        visStartMs: Long,
+        visEndMs: Long
+    ): List<CachedMajorTick> {
+        val marginMs = tickIntervalSec * 1000L
+        if (cachedZoneId == zoneId &&
+            cachedIntervalSec == tickIntervalSec &&
+            visStartMs - marginMs >= bufferStartMs &&
+            visEndMs + marginMs <= bufferEndMs
+        ) {
+            return cachedTicks
+        }
+
+        val bufMarginMs = 24L * 3600L * 1000L
+        val targetStartMs = visStartMs - bufMarginMs
+        val targetEndMs = visEndMs + bufMarginMs
+        val startDay = Instant.ofEpochMilli(targetStartMs).atZone(zoneId).toLocalDate()
+        val endDay = Instant.ofEpochMilli(targetEndMs).atZone(zoneId).toLocalDate()
+        val useSecondsFormat = tickIntervalSec < 60L
+        val fmt = if (useSecondsFormat) TIME_HH_MM_SS else TIME_HH_MM
+        val result = ArrayList<CachedMajorTick>(96)
+
+        var dayCursor = startDay
+        while (!dayCursor.isAfter(endDay)) {
+            val dayStartZdt = dayCursor.atStartOfDay(zoneId)
+            val dayStartMs = dayStartZdt.toInstant().toEpochMilli()
+            val nextDayMs = dayCursor.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
+            val firstStep = max(0L, (targetStartMs - marginMs - dayStartMs) / marginMs)
+            var tickZdt = dayStartZdt.plusSeconds(firstStep * tickIntervalSec)
+            var tickMs = tickZdt.toInstant().toEpochMilli()
+            while (tickMs < nextDayMs && tickMs <= targetEndMs + marginMs) {
+                if (tickMs >= targetStartMs - marginMs) {
+                    val isMidnight = tickZdt.hour == 0 && tickZdt.minute == 0 && tickZdt.second == 0
+                    result.add(
+                        CachedMajorTick(
+                            epochMs = tickMs,
+                            isMidnight = isMidnight,
+                            label = tickZdt.format(fmt),
+                            midnightBadge = if (isMidnight) tickZdt.format(MIDNIGHT_DATE_FMT) else null
+                        )
+                    )
+                }
+                tickZdt = tickZdt.plusSeconds(tickIntervalSec)
+                tickMs = tickZdt.toInstant().toEpochMilli()
+            }
+            dayCursor = dayCursor.plusDays(1)
+        }
+
+        cachedZoneId = zoneId
+        cachedIntervalSec = tickIntervalSec
+        bufferStartMs = targetStartMs
+        bufferEndMs = targetEndMs
+        cachedTicks = result
+        return result
+    }
+}
+
 private class WindowedLayoutCache {
-    var recordsRef: List<TimelineRecord>? = null
+    var itemsRef: List<TimelineDisplayItem>? = null
     var minDrawnDurationMs: Long = -1L
     var windowStartMs: Long = 0L
     var windowEndMs: Long = -1L
-    var layoutResult: TimelineLayoutResult = TimelineLayoutResult()
+    var layoutResult: UnifiedTimelineLayoutResult = UnifiedTimelineLayoutResult()
 
     fun getOrCompute(
-        records: List<TimelineRecord>,
+        displayItems: List<TimelineDisplayItem>,
         visStartMs: Long,
         visEndMs: Long,
         pxPerMs: Double,
         minCardHeightPx: Float,
         isPinching: Boolean
-    ): TimelineLayoutResult {
-        if (records.isEmpty() || pxPerMs <= 0.0) {
-            recordsRef = records
-            layoutResult = TimelineLayoutResult()
+    ): UnifiedTimelineLayoutResult {
+        if (displayItems.isEmpty() || pxPerMs <= 0.0) {
+            itemsRef = displayItems
+            layoutResult = UnifiedTimelineLayoutResult()
             return layoutResult
         }
 
         val minDrawnMs = ceil(minCardHeightPx.toDouble() / pxPerMs).toLong().coerceAtLeast(1L)
-        val sameRecords = recordsRef === records
+        val sameItems = itemsRef === displayItems
         val sameScale = minDrawnMs == minDrawnDurationMs
         val insideBufferedWindow = visStartMs >= windowStartMs && visEndMs <= windowEndMs
 
-        if (sameRecords && sameScale && insideBufferedWindow) {
+        if (sameItems && sameScale && insideBufferedWindow) {
             return layoutResult
         }
 
-        // During active pinch use a tight 2h buffer; at rest/scroll compute a generous 12h buffer
-        // so scrolling across hours needs zero layout recalculations.
-        val bufferMs = if (isPinching) 2L * 3600L * 1000L else 12L * 3600L * 1000L
+        // Keep a consistent 12h buffer even while pinching so entries just outside a narrow
+        // window never drop out on pinch start/end and reshuffle card columns.
+        val bufferMs = 12L * 3600L * 1000L
+        TimelineTraceCounters.onLayoutCacheMiss()
         val sliceStart = visStartMs - bufferMs
         val sliceEnd = visEndMs + bufferMs
-        val subset = TimelineEngine.queryRecordsInRange(records, sliceStart, sliceEnd)
+        val subset = SpaceBlockEngine.queryDisplayItemsInRange(displayItems, sliceStart, sliceEnd)
 
-        val computed = TimelineEngine.layoutVisualTimeline(
-            sortedRecords = subset,
+        val computed = TimelineEngine.layoutDisplayItems(
+            displayItems = subset,
             pxPerMs = pxPerMs,
             minCardHeightPx = minCardHeightPx,
             alreadySorted = true
         )
 
-        recordsRef = records
+        itemsRef = displayItems
         this.minDrawnDurationMs = minDrawnMs
         this.windowStartMs = sliceStart
         this.windowEndMs = sliceEnd
@@ -158,22 +250,25 @@ private class WindowedLayoutCache {
 @Composable
 fun TimelineCanvas(
     viewportState: TimelineViewportState,
-    records: List<TimelineRecord>,
+    displayItems: List<TimelineDisplayItem>,
+    actionColorsById: Map<String, Color> = emptyMap(),
     zoneId: ZoneId,
     nowMillisProvider: () -> Long,
     onViewportMeasured: (Float) -> Unit,
-    onVisibleHeaderChanged: (topDate: LocalDate, showJumpToNow: Boolean) -> Unit,
+    onVisibleHeaderChanged: (topDate: LocalDate, showBackToNow: Boolean) -> Unit,
     onViewportGestureUpdate: (topTimeMs: Long, dpPerSecond: Double, isGestureActive: Boolean) -> Unit,
     onEntryClick: (SpaceEntry) -> Unit,
+    onSpaceBlockClick: (SpaceBlock) -> Unit,
     onAmbiguousCandidatesClick: (candidates: List<TimelineRecord>) -> Unit,
     onAccessibleZoom: (Double) -> Unit,
     onAccessibleScrollFraction: (Double) -> Unit,
     onJumpToNow: () -> Unit,
+    backdropState: TimelineBackdropState? = null,
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
     val viewConfig = LocalViewConfiguration.current
-    val textMeasurer = rememberTextMeasurer(cacheSize = 256)
+    val textMeasurer = rememberTextMeasurer(cacheSize = 2048)
     val coroutineScope = rememberCoroutineScope()
 
     var canvasWidthPx by remember { mutableFloatStateOf(0f) }
@@ -186,29 +281,38 @@ fun TimelineCanvas(
     val minLabelGapPx = with(density) { 44.dp.toPx() }
     val laneAreaWidthPx = max(1f, canvasWidthPx - rulerWidthPx)
 
-    // Local high-frequency gesture state: read inside Canvas DrawScope and snapshotFlow ONLY,
-    // preventing recomposition of TimelineScreen during vertical scroll, fling, and pinch.
+    // Local high-frequency gesture state: owned by TimelineCanvas during touch, fling, and settle.
+    // ViewModel echoes NEVER overwrite these values; only explicit navigation commands
+    // (viewportCommandVersion > 0 or pendingJump) may reposition the viewport externally.
     var localTopTimeMs by remember { mutableLongStateOf(viewportState.topTimeMs) }
+    var exactTopTimeMs by remember { mutableDoubleStateOf(viewportState.topTimeMs.toDouble()) }
     var localDpPerSecond by remember { mutableDoubleStateOf(viewportState.dpPerSecond) }
     var isGestureActive by remember { mutableStateOf(false) }
+    var isFlinging by remember { mutableStateOf(false) }
     var isPinching by remember { mutableStateOf(false) }
+    var isProgrammaticJump by remember { mutableStateOf(false) }
+    var hasDraggedOrFlung by remember { mutableStateOf(false) }
+    var flingToken by remember { mutableLongStateOf(0L) }
+    var flingJob by remember { mutableStateOf<Job?>(null) }
+    var appliedCommandVersion by remember { mutableLongStateOf(0L) }
 
-    LaunchedEffect(viewportState.topTimeMs, viewportState.dpPerSecond, isGestureActive) {
-        if (!isGestureActive) {
+    LaunchedEffect(viewportState.viewportCommandVersion) {
+        if (viewportState.viewportCommandVersion > appliedCommandVersion) {
+            ++flingToken
+            flingJob?.cancel()
+            flingJob = null
+            isFlinging = false
+            isProgrammaticJump = false
+            isGestureActive = false
+            hasDraggedOrFlung = false
             localTopTimeMs = viewportState.topTimeMs
+            exactTopTimeMs = viewportState.topTimeMs.toDouble()
             localDpPerSecond = viewportState.dpPerSecond
+            appliedCommandVersion = viewportState.viewportCommandVersion
         }
     }
 
-    val layoutCache = remember { WindowedLayoutCache() }
-    val titleCache = remember(density.density, density.fontScale) {
-        LruCache<TitleCacheKey, TextLayoutResult>(256)
-    }
-    val rulerLabelCache = remember(density.density, density.fontScale) {
-        HashMap<String, TextLayoutResult>(64)
-    }
-
-    val latestRecords by rememberUpdatedState(records)
+    val latestDisplayItems by rememberUpdatedState(displayItems)
     val latestZoneId by rememberUpdatedState(zoneId)
     val latestCanvasWidthPx by rememberUpdatedState(canvasWidthPx)
     val latestCanvasHeightPx by rememberUpdatedState(canvasHeightPx)
@@ -217,24 +321,121 @@ fun TimelineCanvas(
     val latestViewportInitialized by rememberUpdatedState(viewportState.hasInitializedViewport)
     val latestVmTopMs by rememberUpdatedState(viewportState.topTimeMs)
     val latestVmDpSec by rememberUpdatedState(viewportState.dpPerSecond)
+    val latestVmCommandVersion by rememberUpdatedState(viewportState.viewportCommandVersion)
 
-    // Notify header date & "Today" button visibility ONLY when those discrete values change
+    // Handle smooth "Back to now" animated approach (jumping near destination for multi-day gaps)
+    val pendingJump = viewportState.pendingJump
+    LaunchedEffect(pendingJump?.requestId) {
+        val target = pendingJump ?: return@LaunchedEffect
+        ++flingToken
+        flingJob?.cancel()
+        flingJob = null
+        isFlinging = false
+        isGestureActive = false
+        hasDraggedOrFlung = false
+        isProgrammaticJump = true
+        var completed = false
+        try {
+            val curPxPerMs = (localDpPerSecond * density.density) / 1000.0
+            val heightPx = latestCanvasHeightPx
+            if (curPxPerMs > 0.0 && heightPx > 0f) {
+                val targetTop = target.targetTopMs
+                val deltaMs = targetTop - localTopTimeMs
+                val deltaPx = abs(deltaMs.toDouble() * curPxPerMs)
+                val maxAnimPx = heightPx * 1.8
+                if (deltaPx > maxAnimPx) {
+                    val approachMs = ((maxAnimPx * 0.85) / curPxPerMs).roundToLong()
+                    localTopTimeMs = if (deltaMs > 0L) targetTop - approachMs else targetTop + approachMs
+                }
+                val animStartMs = localTopTimeMs
+                val animDeltaMs = targetTop - animStartMs
+                if (abs(animDeltaMs) > 0L) {
+                    val anim = Animatable(0f)
+                    anim.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing)
+                    ) {
+                        if (!isProgrammaticJump || isGestureActive) {
+                            throw CancellationException("Smooth jump interrupted by user touch")
+                        }
+                        localTopTimeMs = animStartMs + (animDeltaMs.toDouble() * value).roundToLong()
+                    }
+                }
+                if (isProgrammaticJump && !isGestureActive) {
+                    localTopTimeMs = targetTop
+                    exactTopTimeMs = targetTop.toDouble()
+                    completed = true
+                }
+            } else {
+                localTopTimeMs = target.targetTopMs
+                exactTopTimeMs = target.targetTopMs.toDouble()
+                completed = true
+            }
+        } finally {
+            isProgrammaticJump = false
+            if (completed) {
+                onViewportGestureUpdate(target.targetTopMs, localDpPerSecond, false)
+            }
+        }
+    }
+
+    val layoutCache = remember { WindowedLayoutCache() }
+    val majorTickCache = remember { MajorTickCache() }
+    val titleCache = remember(density.density, density.fontScale) {
+        LruCache<TitleCacheKey, TextLayoutResult>(2048)
+    }
+    val timeSummaryCache = remember(zoneId) {
+        LruCache<String, String>(2048)
+    }
+    val rulerLabelCache = remember(density.density, density.fontScale) {
+        HashMap<String, TextLayoutResult>(128)
+    }
+
+    // Notify active date & contextual "Back to now" visibility ONLY when those discrete values change.
+    // "Back to now" uses separate reveal vs dismissal margins to prevent flicker, waits for the
+    // initial gesture to settle before revealing, and remains steady through subsequent drags/pinches.
     LaunchedEffect(zoneId) {
+        var isBackShown = false
         snapshotFlow {
             val topMs = localTopTimeMs
             val dpSec = localDpPerSecond
-            val pxPerMs = (dpSec * density.density) / 1000.0
-            val visEndMs = TimelineCoordinateMath.visibleEndTimeMs(topMs, pxPerMs, latestCanvasHeightPx)
+            val heightPx = latestCanvasHeightPx
+            val active = isGestureActive
+            val progJump = isProgrammaticJump
             val topDate = Instant.ofEpochMilli(topMs).atZone(latestZoneId).toLocalDate()
-            val nowMs = nowMillisProvider()
-            val isNowVisible = nowMs in topMs..visEndMs
-            val showJump = !isNowVisible || abs(nowMs - topMs) > 4L * 3600L * 1000L
-            topDate to showJump
+            val showBack = if (heightPx <= 0f) {
+                false
+            } else {
+                val pxPerMs = (dpSec * density.density) / 1000.0
+                val visEndMs = TimelineCoordinateMath.visibleEndTimeMs(topMs, pxPerMs, heightPx)
+                val spanMs = (visEndMs - topMs).coerceAtLeast(60_000L)
+                val revealOutsideMarginMs = (spanMs * 0.08).roundToLong().coerceIn(5L * 60_000L, 30L * 60_000L)
+                val dismissInsideMarginMs = (spanMs * 0.12).roundToLong().coerceIn(8L * 60_000L, 45L * 60_000L)
+                val nowMs = nowMillisProvider()
+                val isOutsideReveal = nowMs < topMs - revealOutsideMarginMs || nowMs > visEndMs + revealOutsideMarginMs
+                val isInsideDismiss = nowMs in (topMs + dismissInsideMarginMs)..(visEndMs - dismissInsideMarginMs)
+                isBackShown = if (isBackShown) {
+                    !isInsideDismiss
+                } else {
+                    isOutsideReveal && !active && !progJump
+                }
+                isBackShown
+            }
+            topDate to showBack
         }
             .distinctUntilChanged()
-            .collect { (topDate, showJump) ->
-                onVisibleHeaderChanged(topDate, showJump)
+            .collect { (topDate, showBack) ->
+                onVisibleHeaderChanged(topDate, showBack)
             }
+    }
+
+    if (backdropState != null) {
+        LaunchedEffect(backdropState) {
+            snapshotFlow { Triple(localTopTimeMs, localDpPerSecond, latestDisplayItems) }
+                .collect {
+                    backdropState.contentTick++
+                }
+        }
     }
 
     // Notify ViewModel ONLY when gesture settles or buffered window crosses chunk bounds
@@ -242,16 +443,17 @@ fun TimelineCanvas(
         var lastSyncedChunks: Pair<Long, Long>? = null
         snapshotFlow {
             val initialized = latestViewportInitialized
-            val active = isGestureActive
+            val pendingCommand = appliedCommandVersion < latestVmCommandVersion
+            val active = isGestureActive || isProgrammaticJump
             val topMs = localTopTimeMs
             val dpSec = localDpPerSecond
             val pxPerMs = (dpSec * density.density) / 1000.0
             val endMs = TimelineCoordinateMath.visibleEndTimeMs(topMs, pxPerMs, latestCanvasHeightPx)
             val cStart = DuospectRepository.chunkIndexFor(topMs - DuospectRepository.DEFAULT_BUFFER_MS)
             val cEnd = DuospectRepository.chunkIndexFor(endMs + DuospectRepository.DEFAULT_BUFFER_MS)
-            Triple(initialized, Triple(topMs, dpSec, active), cStart to cEnd)
-        }.collect { (initialized, state, chunkRange) ->
-            if (!initialized) return@collect
+            Triple(initialized && !pendingCommand, Triple(topMs, dpSec, active), cStart to cEnd)
+        }.collect { (ready, state, chunkRange) ->
+            if (!ready || isProgrammaticJump) return@collect
             val (topMs, dpSec, active) = state
             if (!active) {
                 lastSyncedChunks = chunkRange
@@ -267,8 +469,6 @@ fun TimelineCanvas(
             }
         }
     }
-
-    var flingJob by remember { mutableStateOf<Job?>(null) }
 
     val noFontPadStyle = remember { PlatformTextStyle(includeFontPadding = false) }
     val rulerLabelStyle = remember {
@@ -319,12 +519,33 @@ fun TimelineCanvas(
     val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(10f, 7f), 0f) }
     val prospectStroke = remember(dashEffect) { Stroke(width = with(density) { 1.2.dp.toPx() }, pathEffect = dashEffect) }
     val retrospectStroke = remember { Stroke(width = with(density) { 1.dp.toPx() }) }
+    val blockStroke = remember { Stroke(width = with(density) { 1.5.dp.toPx() }) }
     val zeroProspectStroke = remember { Stroke(width = with(density) { 1.4.dp.toPx() }) }
 
     Box(
         modifier = modifier
             .fillMaxSize()
             .clipToBounds()
+            .then(
+                if (backdropState != null) {
+                    Modifier
+                        .onGloballyPositioned { coords ->
+                            backdropState.originInRoot = coords.positionInRoot()
+                        }
+                        .drawWithContent {
+                            if (drawContext.canvas.nativeCanvas.isHardwareAccelerated) {
+                                backdropState.graphicsLayer.record {
+                                    this@drawWithContent.drawContent()
+                                }
+                                drawLayer(backdropState.graphicsLayer)
+                            } else {
+                                drawContent()
+                            }
+                        }
+                } else {
+                    Modifier
+                }
+            )
             .onSizeChanged { size ->
                 canvasWidthPx = size.width.toFloat()
                 canvasHeightPx = size.height.toFloat()
@@ -350,7 +571,7 @@ fun TimelineCanvas(
                         onAccessibleScrollFraction(0.5)
                         true
                     },
-                    CustomAccessibilityAction("Jump to now") {
+                    CustomAccessibilityAction("Back to now") {
                         onJumpToNow()
                         true
                     }
@@ -359,14 +580,21 @@ fun TimelineCanvas(
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    val wasFlinging = isFlinging || (flingJob?.isActive == true)
+                    ++flingToken
                     flingJob?.cancel()
+                    flingJob = null
+                    isFlinging = false
+                    isProgrammaticJump = false
                     isGestureActive = true
                     isPinching = false
+                    hasDraggedOrFlung = wasFlinging
 
                     val velocityTracker = VelocityTracker()
                     velocityTracker.addPosition(down.uptimeMillis, down.position)
 
-                    var prevCentroidY = down.position.y
+                    var prevPositions = mapOf(down.id to down.position)
+                    exactTopTimeMs = localTopTimeMs.toDouble()
                     var totalMoved = 0f
                     var multiTouchSeen = false
                     var lastTapPosition = down.position
@@ -381,11 +609,58 @@ fun TimelineCanvas(
                         if (pressedChanges.size > 1) {
                             multiTouchSeen = true
                             isPinching = true
+                            hasDraggedOrFlung = true
                         }
 
-                        val currCentroid = event.calculateCentroid(useCurrent = true)
-                        val zoom = if (pressedChanges.size >= 2) event.calculateZoom() else 1f
-                        val pan = event.calculatePan()
+                        // Compute pan and zoom strictly from pointers that were pressed in BOTH
+                        // the previous and current event so ACTION_POINTER_DOWN / ACTION_POINTER_UP
+                        // never inject a phantom centroid jump or scale jump.
+                        val commonChanges = pressedChanges.filter { it.id in prevPositions }
+                        var commonDx = 0f
+                        var commonDy = 0f
+                        var prevCommonCentroidY = 0f
+                        var currCommonCentroidY = 0f
+                        var zoomFactor = 1.0
+
+                        if (commonChanges.isNotEmpty()) {
+                            var sumPrevX = 0.0
+                            var sumPrevY = 0.0
+                            var sumCurrX = 0.0
+                            var sumCurrY = 0.0
+                            for (c in commonChanges) {
+                                val p = prevPositions[c.id]!!
+                                sumPrevX += p.x
+                                sumPrevY += p.y
+                                sumCurrX += c.position.x
+                                sumCurrY += c.position.y
+                            }
+                            val inv = 1.0 / commonChanges.size.toDouble()
+                            val prevCentroidX = sumPrevX * inv
+                            val prevCentroidY = sumPrevY * inv
+                            val currCentroidX = sumCurrX * inv
+                            val currCentroidY = sumCurrY * inv
+                            prevCommonCentroidY = prevCentroidY.toFloat()
+                            currCommonCentroidY = currCentroidY.toFloat()
+                            commonDx = (currCentroidX - prevCentroidX).toFloat()
+                            commonDy = (currCentroidY - prevCentroidY).toFloat()
+
+                            if (commonChanges.size >= 2) {
+                                var prevDistSum = 0.0
+                                var currDistSum = 0.0
+                                for (c in commonChanges) {
+                                    val p = prevPositions[c.id]!!
+                                    val pdx = p.x - prevCentroidX
+                                    val pdy = p.y - prevCentroidY
+                                    prevDistSum += sqrt(pdx * pdx + pdy * pdy)
+                                    val cdx = c.position.x - currCentroidX
+                                    val cdy = c.position.y - currCentroidY
+                                    currDistSum += sqrt(cdx * cdx + cdy * cdy)
+                                }
+                                if (prevDistSum > 2.0 && currDistSum > 2.0) {
+                                    zoomFactor = currDistSum / prevDistSum
+                                }
+                            }
+                        }
 
                         if (pressedChanges.size == 1 && !multiTouchSeen) {
                             val single = pressedChanges.first()
@@ -393,45 +668,46 @@ fun TimelineCanvas(
                             lastTapPosition = single.position
                         }
 
-                        totalMoved += sqrt(pan.x * pan.x + pan.y * pan.y)
+                        totalMoved += sqrt(commonDx * commonDx + commonDy * commonDy)
 
                         val hasSignificantMove = multiTouchSeen || totalMoved > viewConfig.touchSlop
-                        if (hasSignificantMove) {
+                        if (hasSignificantMove && commonChanges.isNotEmpty()) {
+                            hasDraggedOrFlung = true
                             val vpHeightDp = latestViewportHeightDp.coerceAtLeast(120f)
                             val minDp = TimelineCoordinateMath.minDpPerSecond(vpHeightDp)
                             val maxDp = TimelineCoordinateMath.maxDpPerSecond(vpHeightDp)
 
                             val oldPxPerMs = (localDpPerSecond * density.density) / 1000.0
-                            val nextDp = if (pressedChanges.size >= 2 && zoom != 1f) {
-                                (localDpPerSecond * zoom.toDouble()).coerceIn(minDp, maxDp)
+                            val nextDp = if (commonChanges.size >= 2 && zoomFactor != 1.0) {
+                                (localDpPerSecond * zoomFactor).coerceIn(minDp, maxDp)
                             } else {
                                 localDpPerSecond
                             }
                             val newPxPerMs = (nextDp * density.density) / 1000.0
 
-                            val currAnchorY = if (currCentroid != Offset.Unspecified) currCentroid.y else prevCentroidY
-                            val nextTopTimeMs = TimelineCoordinateMath.zoomAndPanTopTimeMs(
-                                oldTopTimeMs = localTopTimeMs,
+                            // Anchor the timestamp under the gesture midpoint using the clamped scale
+                            val nextExactTop = TimelineCoordinateMath.zoomAndPanTopTimeMsExact(
+                                oldTopTimeMs = exactTopTimeMs,
                                 oldPxPerMs = oldPxPerMs,
                                 newPxPerMs = newPxPerMs,
-                                prevAnchorY = prevCentroidY,
-                                currAnchorY = currAnchorY
+                                prevAnchorY = prevCommonCentroidY,
+                                currAnchorY = currCommonCentroidY
                             )
 
-                            localTopTimeMs = nextTopTimeMs
+                            exactTopTimeMs = nextExactTop
+                            localTopTimeMs = nextExactTop.roundToLong()
                             localDpPerSecond = nextDp
                             event.changes.forEach { if (it.positionChanged()) it.consume() }
                         }
 
-                        if (currCentroid != Offset.Unspecified) {
-                            prevCentroidY = currCentroid.y
-                        }
+                        prevPositions = pressedChanges.associate { it.id to it.position }
                     }
 
                     isPinching = false
 
-                    if (!multiTouchSeen && totalMoved <= viewConfig.touchSlop) {
+                    if (!wasFlinging && !multiTouchSeen && totalMoved <= viewConfig.touchSlop) {
                         isGestureActive = false
+                        hasDraggedOrFlung = false
                         val curPxPerMs = (localDpPerSecond * density.density) / 1000.0
                         val visEndMs = TimelineCoordinateMath.visibleEndTimeMs(
                             localTopTimeMs,
@@ -440,14 +716,14 @@ fun TimelineCanvas(
                         )
                         val curLaneWidth = max(1f, latestCanvasWidthPx - rulerWidthPx)
                         val currentLayout = layoutCache.getOrCompute(
-                            records = latestRecords,
+                            displayItems = latestDisplayItems,
                             visStartMs = localTopTimeMs,
                             visEndMs = visEndMs,
                             pxPerMs = curPxPerMs,
                             minCardHeightPx = minCardHeightPx,
                             isPinching = false
                         )
-                        val hit = TimelineEngine.hitTestVisualTimeline(
+                        val hit = TimelineEngine.hitTestDisplayItems(
                             layout = currentLayout,
                             tapX = lastTapPosition.x,
                             tapY = lastTapPosition.y,
@@ -459,34 +735,71 @@ fun TimelineCanvas(
                             minTouchPx = minTouchPx
                         )
                         when (hit) {
-                            is TimelineHitTarget.SingleEntry -> onEntryClick(hit.placed.record.spaceEntry)
-                            is TimelineHitTarget.AmbiguousCandidates -> onAmbiguousCandidatesClick(
-                                hit.candidates.map { it.record }
-                            )
+                            is DisplayHitTarget.SingleItem -> when (val item = hit.placed.item) {
+                                is TimelineDisplayItem.Entry -> onEntryClick(item.record.spaceEntry)
+                                is TimelineDisplayItem.Block -> onSpaceBlockClick(item.block)
+                            }
+
+                            is DisplayHitTarget.AmbiguousItems -> {
+                                val entryCandidates = hit.candidates.flatMap { placed ->
+                                    when (val item = placed.item) {
+                                        is TimelineDisplayItem.Entry -> listOf(item.record)
+                                        is TimelineDisplayItem.Block -> item.block.records
+                                    }
+                                }.distinctBy { it.spaceEntry.entry.id }
+                                if (hit.candidates.size == 1 && hit.candidates[0].item is TimelineDisplayItem.Block) {
+                                    onSpaceBlockClick((hit.candidates[0].item as TimelineDisplayItem.Block).block)
+                                } else if (entryCandidates.size == 1 && hit.candidates.all { it.item is TimelineDisplayItem.Entry }) {
+                                    onEntryClick(entryCandidates[0].spaceEntry)
+                                } else if (entryCandidates.isNotEmpty()) {
+                                    onAmbiguousCandidatesClick(entryCandidates)
+                                }
+                            }
+
                             null -> Unit
                         }
-                    } else if (!multiTouchSeen) {
+                    } else if (!multiTouchSeen && totalMoved > viewConfig.touchSlop) {
                         val velY = velocityTracker.calculateVelocity().y
                         if (abs(velY) > 120f) {
-                            flingJob = coroutineScope.launch {
-                                val decay = exponentialDecay<Float>(frictionMultiplier = 2.4f)
-                                val animY = Animatable(0f)
-                                var lastAnimY = 0f
-                                animY.animateDecay(velY, decay) {
-                                    val dy = value - lastAnimY
-                                    lastAnimY = value
-                                    val curPxPerMs = (localDpPerSecond * density.density) / 1000.0
-                                    if (curPxPerMs > 0.0) {
-                                        localTopTimeMs -= (dy.toDouble() / curPxPerMs).roundToLong()
+                            val myToken = ++flingToken
+                            isFlinging = true
+                            hasDraggedOrFlung = true
+                            val launched = coroutineScope.launch {
+                                try {
+                                    val decay = exponentialDecay<Float>(frictionMultiplier = 2.4f)
+                                    val animY = Animatable(0f)
+                                    var lastAnimY = 0f
+                                    animY.animateDecay(velY, decay) {
+                                        if (flingToken != myToken) return@animateDecay
+                                        val dy = value - lastAnimY
+                                        lastAnimY = value
+                                        val curPxPerMs = (localDpPerSecond * density.density) / 1000.0
+                                        if (curPxPerMs > 0.0) {
+                                            exactTopTimeMs -= (dy.toDouble() / curPxPerMs)
+                                            localTopTimeMs = exactTopTimeMs.roundToLong()
+                                        }
+                                    }
+                                } finally {
+                                    if (flingToken == myToken) {
+                                        flingJob = null
+                                        isFlinging = false
+                                        isGestureActive = false
+                                        hasDraggedOrFlung = false
                                     }
                                 }
-                                isGestureActive = false
+                            }
+                            if (flingToken == myToken) {
+                                flingJob = launched
+                            } else {
+                                launched.cancel()
                             }
                         } else {
                             isGestureActive = false
+                            hasDraggedOrFlung = false
                         }
                     } else {
                         isGestureActive = false
+                        hasDraggedOrFlung = false
                     }
                 }
             }
@@ -503,42 +816,45 @@ fun TimelineCanvas(
             val curLaneAreaW = max(1f, size.width - rulerWidthPx)
 
             val layout = layoutCache.getOrCompute(
-                records = records,
+                displayItems = displayItems,
                 visStartMs = topMs,
                 visEndMs = visEndMs,
                 pxPerMs = curPxPerMs,
                 minCardHeightPx = minCardHeightPx,
                 isPinching = isPinching
             )
+            if (TimelineTraceCounters.enabled) {
+                val visibleCards = layout.items
+                    .filter { it.drawnEndMs >= topMs && it.drawnStartMs <= visEndMs }
+                    .map {
+                        com.example.domain.RenderedCardPlacement(
+                            id = it.item.id,
+                            columnIndex = it.columnIndex,
+                            columnCount = it.columnCount,
+                            leftFraction = it.leftFraction,
+                            rightFraction = it.rightFraction
+                        )
+                    }
+                TimelineTraceCounters.onRenderFrame(topMs, curDpPerSec, isGestureActive, visibleCards)
+            }
 
             val tickIntervalSec = TimelineCoordinateMath.chooseRulerIntervalSeconds(curPxPerSec, minLabelGapPx)
             val tickIntervalMs = tickIntervalSec * 1000L
-            val useSecondsFormat = tickIntervalSec < 60L
-
-            val visStartZdt = Instant.ofEpochMilli(topMs).atZone(zoneId)
-            val endDay = Instant.ofEpochMilli(visEndMs).atZone(zoneId).toLocalDate()
-
-            // Collect visible major ticks in [topMs - tickIntervalMs, visEndMs + tickIntervalMs] in one pass
-            val majorTicks = ArrayList<Pair<Long, ZonedDateTime>>(24)
-            var dayCursor = visStartZdt.toLocalDate()
-            while (!dayCursor.isAfter(endDay)) {
-                val dayStartZdt = dayCursor.atStartOfDay(zoneId)
-                val dayStartMs = dayStartZdt.toInstant().toEpochMilli()
-                val nextDayMs = dayCursor.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
-                val firstStep = max(0L, (topMs - tickIntervalMs - dayStartMs) / tickIntervalMs)
-                var tickZdt = dayStartZdt.plusSeconds(firstStep * tickIntervalSec)
-                var tickMs = tickZdt.toInstant().toEpochMilli()
-                while (tickMs < nextDayMs && tickMs <= visEndMs + tickIntervalMs) {
-                    if (tickMs >= topMs - tickIntervalMs) {
-                        majorTicks.add(tickMs to tickZdt)
-                    }
-                    tickZdt = tickZdt.plusSeconds(tickIntervalSec)
-                    tickMs = tickZdt.toInstant().toEpochMilli()
-                }
-                dayCursor = dayCursor.plusDays(1)
+            val allCachedTicks = majorTickCache.getTicks(
+                zoneId = zoneId,
+                tickIntervalSec = tickIntervalSec,
+                visStartMs = topMs,
+                visEndMs = visEndMs
+            )
+            var tickStartIdx = allCachedTicks.binarySearch { tick ->
+                tick.epochMs.compareTo(topMs - tickIntervalMs)
+            }
+            if (tickStartIdx < 0) tickStartIdx = -tickStartIdx - 1
+            var tickEndIdx = tickStartIdx
+            while (tickEndIdx < allCachedTicks.size && allCachedTicks[tickEndIdx].epochMs <= visEndMs + tickIntervalMs) {
+                tickEndIdx++
             }
 
-            // 1) Grid lines & entries clipped to phone-width lane area
             val cornerRadiusPx = 6.dp.toPx()
             val dotRadiusPx = 3.dp.toPx()
             val cardPadH = 6.dp.toPx()
@@ -552,15 +868,16 @@ fun TimelineCanvas(
                 val drawHalfSubTicks = tickIntervalSec >= 60L && (tickIntervalSec * 0.5 * curPxPerSec) >= minGridGapForHalf
                 val halfStepMs = tickIntervalMs / 2L
 
-                for ((tickMs, tickZdt) in majorTicks) {
+                for (ti in tickStartIdx until tickEndIdx) {
+                    val tick = allCachedTicks[ti]
+                    val tickMs = tick.epochMs
                     val y = TimelineCoordinateMath.timeToY(tickMs, topMs, curPxPerMs)
-                    val isMidnight = tickZdt.hour == 0 && tickZdt.minute == 0 && tickZdt.second == 0
                     if (y in -4f..(size.height + 4f)) {
                         drawLine(
-                            color = if (isMidnight) DuospectColors.BorderMuted else DuospectColors.Hairline,
+                            color = if (tick.isMidnight) DuospectColors.BorderMuted else DuospectColors.Hairline,
                             start = Offset(rulerWidthPx, y),
                             end = Offset(size.width, y),
-                            strokeWidth = if (isMidnight) midnightStrokePx else hairlineStrokePx
+                            strokeWidth = if (tick.isMidnight) midnightStrokePx else hairlineStrokePx
                         )
                     }
                     if (drawHalfSubTicks) {
@@ -577,13 +894,10 @@ fun TimelineCanvas(
                     }
                 }
 
-                // 2) Draw EVERY entry individually anchored at exact startMs using shared visible card geometry
-                for (placed in layout.entries) {
-                    if (placed.drawnEndMs < topMs || placed.drawnStartMs > visEndMs) continue
-
-                    val rec = placed.record
-                    val entry = rec.spaceEntry.entry
-                    val isProspect = entry.mode == EntryMode.PROSPECT
+                // Draw EVERY item anchored at exact startMs using shared visible card geometry
+                for (placed in layout.items) {
+                    if (placed.drawnStartMs > visEndMs) break
+                    if (placed.drawnEndMs < topMs) continue
 
                     val rect = TimelineEngine.computeCardRect(
                         placed = placed,
@@ -603,116 +917,271 @@ fun TimelineCanvas(
                     val drawBottom = min(drawnEndY, size.height + 24f)
                     val drawHeight = max(1f, drawBottom - drawTop)
 
-                    val surfaceColor = if (isProspect) DuospectColors.ProspectSurface else DuospectColors.RetrospectSurface
-                    val borderColor = if (isProspect) DuospectColors.ProspectBorder else DuospectColors.RetrospectBorder
+                    when (val item = placed.item) {
+                        is TimelineDisplayItem.Entry -> {
+                            val rec = item.record
+                            val entry = rec.spaceEntry.entry
+                            val isProspect = entry.mode == EntryMode.PROSPECT
+                            val palette = ActionColorHelper.computeCardPalette(
+                                actionColor = actionColorsById[entry.action_id],
+                                isProspect = isProspect
+                            )
 
-                    drawRoundRect(
-                        color = surfaceColor,
-                        topLeft = Offset(left, drawTop),
-                        size = Size(cardWidth, drawHeight),
-                        cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
-                    )
-                    drawRoundRect(
-                        color = borderColor,
-                        topLeft = Offset(left, drawTop),
-                        size = Size(cardWidth, drawHeight),
-                        cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
-                        style = if (isProspect) prospectStroke else retrospectStroke
-                    )
+                            drawRoundRect(
+                                color = palette.fillColor,
+                                topLeft = Offset(left, drawTop),
+                                size = Size(cardWidth, drawHeight),
+                                cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+                            )
 
-                    val effectivePadH = min(cardPadH, cardWidth * 0.16f)
-                    var textLeftOffset = left + effectivePadH
-                    if (rec.isZeroDuration) {
-                        val effectiveDotR = min(dotRadiusPx, cardWidth * 0.22f)
-                        if (effectiveDotR >= 1.2f) {
-                            val dotCenterX = left + effectivePadH + effectiveDotR
-                            val dotCenterY = startY + realHeight / 2f
-                            if (isProspect) {
-                                drawCircle(
-                                    color = DuospectColors.Background,
-                                    radius = effectiveDotR,
-                                    center = Offset(dotCenterX, dotCenterY)
+                            var accentOffsetPx = 0f
+                            val accentBarColor = palette.accentBarColor
+                            if (accentBarColor != null && cardWidth >= 6.dp.toPx() && drawHeight >= 4f) {
+                                val barW = min(
+                                    if (isProspect) 2.5.dp.toPx() else 3.5.dp.toPx(),
+                                    cardWidth * 0.22f
                                 )
-                                drawCircle(
-                                    color = borderColor,
-                                    radius = effectiveDotR,
-                                    center = Offset(dotCenterX, dotCenterY),
-                                    style = zeroProspectStroke
+                                val barInsetX = min(2.dp.toPx(), cardWidth * 0.08f)
+                                val barInsetY = min(2.5.dp.toPx(), drawHeight * 0.16f)
+                                val barH = max(2f, drawHeight - barInsetY * 2f)
+                                drawRoundRect(
+                                    color = accentBarColor,
+                                    topLeft = Offset(left + barInsetX, drawTop + barInsetY),
+                                    size = Size(barW, barH),
+                                    cornerRadius = CornerRadius(barW / 2f, barW / 2f)
                                 )
-                            } else {
-                                drawCircle(
-                                    color = borderColor,
-                                    radius = effectiveDotR,
-                                    center = Offset(dotCenterX, dotCenterY),
-                                    style = Fill
-                                )
-                            }
-                            textLeftOffset = dotCenterX + effectiveDotR + min(5.dp.toPx(), cardWidth * 0.12f)
-                        }
-                    }
-
-                    val textMaxWidth = ((left + cardWidth - effectivePadH) - textLeftOffset).roundToInt()
-                    if (textMaxWidth >= 14.dp.toPx()) {
-                        val title = entry.label?.takeIf { it.isNotBlank() } ?: entry.action_name ?: "Entry"
-                        val titleLayout = measureCached(
-                            cache = titleCache,
-                            textMeasurer = textMeasurer,
-                            text = title,
-                            style = titleStyle,
-                            maxWidthPx = textMaxWidth,
-                            styleBucket = 0
-                        )
-                        val titleHeight = titleLayout.size.height.toFloat()
-                        val visibleChars = titleLayout.getLineEnd(0, visibleEnd = true)
-                        val rendersOnlyEllipsis = titleLayout.hasVisualOverflow && visibleChars <= 2
-
-                        if (!rendersOnlyEllipsis) {
-                            val isCompactCard = realHeight <= minCardHeightPx + 4.dp.toPx()
-                            val titleTop = when {
-                                startY < 0f -> min(6.dp.toPx(), max(cardPadV, drawnEndY - titleHeight - cardPadV))
-                                isCompactCard -> startY + max(1f, (realHeight - titleHeight) / 2f)
-                                else -> startY + cardPadV
+                                accentOffsetPx = barInsetX + barW
                             }
 
-                            if (titleTop + titleHeight <= drawnEndY - 1.dp.toPx() && titleTop < size.height) {
-                                drawText(
-                                    textLayoutResult = titleLayout,
-                                    topLeft = Offset(textLeftOffset, titleTop)
+                            drawRoundRect(
+                                color = palette.borderColor,
+                                topLeft = Offset(left, drawTop),
+                                size = Size(cardWidth, drawHeight),
+                                cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
+                                style = if (isProspect) prospectStroke else retrospectStroke
+                            )
+
+                            val effectivePadH = min(cardPadH, cardWidth * 0.16f)
+                            val contentStartX = left + max(effectivePadH, accentOffsetPx + min(4.dp.toPx(), cardWidth * 0.1f))
+                            var textLeftOffset = contentStartX
+                            if (rec.isZeroDuration) {
+                                val effectiveDotR = min(dotRadiusPx, cardWidth * 0.22f)
+                                if (effectiveDotR >= 1.2f) {
+                                    val dotCenterX = contentStartX + effectiveDotR
+                                    val dotCenterY = startY + realHeight / 2f
+                                    if (isProspect) {
+                                        drawCircle(
+                                            color = DuospectColors.Background,
+                                            radius = effectiveDotR,
+                                            center = Offset(dotCenterX, dotCenterY)
+                                        )
+                                        drawCircle(
+                                            color = palette.dotColor,
+                                            radius = effectiveDotR,
+                                            center = Offset(dotCenterX, dotCenterY),
+                                            style = zeroProspectStroke
+                                        )
+                                    } else {
+                                        drawCircle(
+                                            color = palette.dotColor,
+                                            radius = effectiveDotR,
+                                            center = Offset(dotCenterX, dotCenterY),
+                                            style = Fill
+                                        )
+                                    }
+                                    textLeftOffset = dotCenterX + effectiveDotR + min(5.dp.toPx(), cardWidth * 0.12f)
+                                }
+                            }
+
+                            val textMaxWidth = ((left + cardWidth - effectivePadH) - textLeftOffset).roundToInt()
+                            if (textMaxWidth >= 14.dp.toPx()) {
+                                val title = entry.label?.takeIf { it.isNotBlank() } ?: entry.action_name ?: "Entry"
+                                val titleLayout = measureCached(
+                                    cache = titleCache,
+                                    textMeasurer = textMeasurer,
+                                    text = title,
+                                    style = titleStyle,
+                                    maxWidthPx = textMaxWidth,
+                                    styleBucket = 0
                                 )
+                                val titleHeight = titleLayout.size.height.toFloat()
+                                val visibleChars = titleLayout.getLineEnd(0, visibleEnd = true)
+                                val rendersOnlyEllipsis = titleLayout.hasVisualOverflow && visibleChars <= 2
 
-                                // Secondary line when card is tall enough (>= 42dp)
-                                val realHeightDp = realHeight / density.density
-                                val nextY = titleTop + titleHeight + 2.dp.toPx()
-                                if (realHeightDp >= 42f && nextY + 13.dp.toPx() <= drawnEndY - cardPadV) {
-                                    val timeStr = formatEntryTimeSummary(rec, zoneId)
-                                    val secText = "${rec.spaceEntry.spaceName} · $timeStr"
-                                    val secLayout = measureCached(
-                                        cache = titleCache,
-                                        textMeasurer = textMeasurer,
-                                        text = secText,
-                                        style = secondaryStyle,
-                                        maxWidthPx = textMaxWidth,
-                                        styleBucket = 1
-                                    )
-                                    val secChars = secLayout.getLineEnd(0, visibleEnd = true)
-                                    if (!(secLayout.hasVisualOverflow && secChars <= 2)) {
-                                        drawText(secLayout, topLeft = Offset(textLeftOffset, nextY))
+                                if (!rendersOnlyEllipsis) {
+                                    val isCompactCard = realHeight <= minCardHeightPx + 4.dp.toPx()
+                                    val titleTop = when {
+                                        startY < 0f -> min(6.dp.toPx(), max(cardPadV, drawnEndY - titleHeight - cardPadV))
+                                        isCompactCard -> startY + max(1f, (realHeight - titleHeight) / 2f)
+                                        else -> startY + cardPadV
+                                    }
 
-                                        val thirdY = nextY + secLayout.size.height + 2.dp.toPx()
-                                        if (realHeightDp >= 62f && thirdY + 13.dp.toPx() <= drawnEndY - cardPadV) {
-                                            val vText = buildValueUnitText(entry.value, entry.action_unit)
-                                            if (vText.isNotEmpty()) {
-                                                val valLayout = measureCached(
-                                                    cache = titleCache,
-                                                    textMeasurer = textMeasurer,
-                                                    text = vText,
-                                                    style = valueStyle,
-                                                    maxWidthPx = textMaxWidth,
-                                                    styleBucket = 2
+                                    if (titleTop + titleHeight <= drawnEndY - 1.dp.toPx() && titleTop < size.height) {
+                                        drawText(
+                                            textLayoutResult = titleLayout,
+                                            color = palette.titleColor,
+                                            topLeft = Offset(textLeftOffset, titleTop)
+                                        )
+
+                                        val realHeightDp = realHeight / density.density
+                                        val nextY = titleTop + titleHeight + 2.dp.toPx()
+                                        if (realHeightDp >= 42f && nextY + 13.dp.toPx() <= drawnEndY - cardPadV) {
+                                            val timeStr = cachedEntryTimeSummary(timeSummaryCache, rec, zoneId)
+                                            val secText = "${rec.spaceEntry.spaceName} · $timeStr"
+                                            val secLayout = measureCached(
+                                                cache = titleCache,
+                                                textMeasurer = textMeasurer,
+                                                text = secText,
+                                                style = secondaryStyle,
+                                                maxWidthPx = textMaxWidth,
+                                                styleBucket = 1
+                                            )
+                                            val secChars = secLayout.getLineEnd(0, visibleEnd = true)
+                                            if (!(secLayout.hasVisualOverflow && secChars <= 2)) {
+                                                drawText(
+                                                    textLayoutResult = secLayout,
+                                                    color = palette.secondaryColor,
+                                                    topLeft = Offset(textLeftOffset, nextY)
                                                 )
-                                                if (!(valLayout.hasVisualOverflow && valLayout.getLineEnd(0, true) <= 2)) {
-                                                    drawText(valLayout, topLeft = Offset(textLeftOffset, thirdY))
+
+                                                val thirdY = nextY + secLayout.size.height + 2.dp.toPx()
+                                                if (realHeightDp >= 62f && thirdY + 13.dp.toPx() <= drawnEndY - cardPadV) {
+                                                    val vText = buildValueUnitText(entry.value, entry.action_unit)
+                                                    if (vText.isNotEmpty()) {
+                                                        val valLayout = measureCached(
+                                                            cache = titleCache,
+                                                            textMeasurer = textMeasurer,
+                                                            text = vText,
+                                                            style = valueStyle,
+                                                            maxWidthPx = textMaxWidth,
+                                                            styleBucket = 2
+                                                        )
+                                                        if (!(valLayout.hasVisualOverflow && valLayout.getLineEnd(0, true) <= 2)) {
+                                                            drawText(
+                                                                textLayoutResult = valLayout,
+                                                                color = palette.secondaryColor,
+                                                                topLeft = Offset(textLeftOffset, thirdY)
+                                                            )
+                                                        }
+                                                    }
                                                 }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        is TimelineDisplayItem.Block -> {
+                            val block = item.block
+                            // Consistent monochrome Space block treatment (no Action colors)
+                            drawRoundRect(
+                                color = BLOCK_FILL_COLOR,
+                                topLeft = Offset(left, drawTop),
+                                size = Size(cardWidth, drawHeight),
+                                cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+                            )
+
+                            // Distinct double-bar Space emblem along the left edge
+                            var emblemEndOffset = 0f
+                            if (cardWidth >= 10.dp.toPx() && drawHeight >= 6f) {
+                                val barW = min(2.dp.toPx(), cardWidth * 0.1f)
+                                val barGap = min(1.5.dp.toPx(), cardWidth * 0.06f)
+                                val barInsetX = min(3.dp.toPx(), cardWidth * 0.08f)
+                                val barInsetY = min(3.dp.toPx(), drawHeight * 0.16f)
+                                val barH = max(2f, drawHeight - barInsetY * 2f)
+                                drawRoundRect(
+                                    color = BLOCK_BADGE_COLOR,
+                                    topLeft = Offset(left + barInsetX, drawTop + barInsetY),
+                                    size = Size(barW, barH),
+                                    cornerRadius = CornerRadius(barW / 2f, barW / 2f)
+                                )
+                                drawRoundRect(
+                                    color = BLOCK_BORDER_COLOR,
+                                    topLeft = Offset(left + barInsetX + barW + barGap, drawTop + barInsetY),
+                                    size = Size(barW, barH),
+                                    cornerRadius = CornerRadius(barW / 2f, barW / 2f)
+                                )
+                                emblemEndOffset = barInsetX + barW * 2f + barGap
+                            }
+
+                            drawRoundRect(
+                                color = BLOCK_BORDER_COLOR,
+                                topLeft = Offset(left, drawTop),
+                                size = Size(cardWidth, drawHeight),
+                                cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
+                                style = blockStroke
+                            )
+
+                            val effectivePadH = min(cardPadH, cardWidth * 0.16f)
+                            val contentStartX = left + max(effectivePadH, emblemEndOffset + min(5.dp.toPx(), cardWidth * 0.12f))
+                            var textLeftOffset = contentStartX
+
+                            if (block.isZeroDuration) {
+                                val effectiveDotR = min(dotRadiusPx, cardWidth * 0.22f)
+                                if (effectiveDotR >= 1.2f) {
+                                    val dotCenterX = contentStartX + effectiveDotR
+                                    val dotCenterY = startY + realHeight / 2f
+                                    drawCircle(
+                                        color = BLOCK_BADGE_COLOR,
+                                        radius = effectiveDotR,
+                                        center = Offset(dotCenterX, dotCenterY),
+                                        style = Fill
+                                    )
+                                    textLeftOffset = dotCenterX + effectiveDotR + min(5.dp.toPx(), cardWidth * 0.12f)
+                                }
+                            }
+
+                            val textMaxWidth = ((left + cardWidth - effectivePadH) - textLeftOffset).roundToInt()
+                            if (textMaxWidth >= 14.dp.toPx()) {
+                                val titleLayout = measureCached(
+                                    cache = titleCache,
+                                    textMeasurer = textMeasurer,
+                                    text = block.spaceName,
+                                    style = titleStyle,
+                                    maxWidthPx = textMaxWidth,
+                                    styleBucket = 0
+                                )
+                                val titleHeight = titleLayout.size.height.toFloat()
+                                val visibleChars = titleLayout.getLineEnd(0, visibleEnd = true)
+                                val rendersOnlyEllipsis = titleLayout.hasVisualOverflow && visibleChars <= 2
+
+                                if (!rendersOnlyEllipsis) {
+                                    val isCompactCard = realHeight <= minCardHeightPx + 4.dp.toPx()
+                                    val titleTop = when {
+                                        startY < 0f -> min(6.dp.toPx(), max(cardPadV, drawnEndY - titleHeight - cardPadV))
+                                        isCompactCard -> startY + max(1f, (realHeight - titleHeight) / 2f)
+                                        else -> startY + cardPadV
+                                    }
+
+                                    if (titleTop + titleHeight <= drawnEndY - 1.dp.toPx() && titleTop < size.height) {
+                                        drawText(
+                                            textLayoutResult = titleLayout,
+                                            color = DuospectColors.TextPrimary,
+                                            topLeft = Offset(textLeftOffset, titleTop)
+                                        )
+
+                                        val realHeightDp = realHeight / density.density
+                                        val nextY = titleTop + titleHeight + 2.dp.toPx()
+                                        if (realHeightDp >= 42f && nextY + 13.dp.toPx() <= drawnEndY - cardPadV) {
+                                            val timeStr = cachedBlockTimeSummary(timeSummaryCache, block, zoneId)
+                                            val countLabel = if (block.records.size == 1) "1 entry" else "${block.records.size} entries"
+                                            val secText = "$timeStr · $countLabel"
+                                            val secLayout = measureCached(
+                                                cache = titleCache,
+                                                textMeasurer = textMeasurer,
+                                                text = secText,
+                                                style = secondaryStyle,
+                                                maxWidthPx = textMaxWidth,
+                                                styleBucket = 1
+                                            )
+                                            val secChars = secLayout.getLineEnd(0, visibleEnd = true)
+                                            if (!(secLayout.hasVisualOverflow && secChars <= 2)) {
+                                                drawText(
+                                                    textLayoutResult = secLayout,
+                                                    color = DuospectColors.TextSecondary,
+                                                    topLeft = Offset(textLeftOffset, nextY)
+                                                )
                                             }
                                         }
                                     }
@@ -722,7 +1191,7 @@ fun TimelineCanvas(
                     }
                 }
 
-                // 4) Draw current time ("now") hairline
+                // Draw current time ("now") hairline
                 val nowMs = nowMillisProvider()
                 if (nowMs in topMs..visEndMs) {
                     val nowY = TimelineCoordinateMath.timeToY(nowMs, topMs, curPxPerMs)
@@ -740,7 +1209,7 @@ fun TimelineCanvas(
                 }
             }
 
-            // 5) Pinned Left Time Ruler
+            // Pinned Left Time Ruler
             drawRect(
                 color = DuospectColors.Background,
                 topLeft = Offset.Zero,
@@ -755,24 +1224,22 @@ fun TimelineCanvas(
 
             clipRect(left = 0f, top = 0f, right = rulerWidthPx, bottom = size.height) {
                 val leftPad = 6.dp.toPx()
-                for ((tickMs, tickZdt) in majorTicks) {
-                    val y = TimelineCoordinateMath.timeToY(tickMs, topMs, curPxPerMs)
-                    val isMidnight = tickZdt.hour == 0 && tickZdt.minute == 0 && tickZdt.second == 0
-                    val label = if (useSecondsFormat) {
-                        tickZdt.format(TIME_HH_MM_SS)
-                    } else {
-                        tickZdt.format(TIME_HH_MM)
-                    }
+                for (ti in tickStartIdx until tickEndIdx) {
+                    val tick = allCachedTicks[ti]
+                    val y = TimelineCoordinateMath.timeToY(tick.epochMs, topMs, curPxPerMs)
+                    val label = tick.label
                     val layoutRes = rulerLabelCache.getOrPut(label) {
-                        if (rulerLabelCache.size > 128) rulerLabelCache.clear()
+                        if (rulerLabelCache.size > 256) rulerLabelCache.clear()
+                        TimelineTraceCounters.onTextMeasurement()
                         textMeasurer.measure(text = label, style = rulerLabelStyle, maxLines = 1)
                     }
                     val labelY = y + 3.dp.toPx()
                     if (labelY + layoutRes.size.height >= 0f && labelY <= size.height) {
                         drawText(layoutRes, topLeft = Offset(leftPad, labelY))
-                        if (isMidnight) {
-                            val dateBadge = tickZdt.format(MIDNIGHT_DATE_FMT)
+                        val dateBadge = tick.midnightBadge
+                        if (dateBadge != null) {
                             val dateLayout = rulerLabelCache.getOrPut("d:$dateBadge") {
+                                TimelineTraceCounters.onTextMeasurement()
                                 textMeasurer.measure(text = dateBadge, style = midnightLabelStyle, maxLines = 1)
                             }
                             val badgeY = labelY + layoutRes.size.height + 1.dp.toPx()
@@ -786,21 +1253,22 @@ fun TimelineCanvas(
         }
 
         // Settled-state semantic overlay: active when idle so TalkBack & UI tests can inspect and click
-        // every visible entry individually, while incurring ZERO measure/layout work during active drag/fling/pinch.
-        if (!isGestureActive && canvasWidthPx > 0f && canvasHeightPx > 0f) {
+        // every visible entry or Space block individually, while incurring ZERO measure/layout work during gestures.
+        if (!hasDraggedOrFlung && !isFlinging && !isProgrammaticJump && canvasWidthPx > 0f && canvasHeightPx > 0f) {
             val pxPerMs = (localDpPerSecond * density.density) / 1000.0
             val visEndMs = TimelineCoordinateMath.visibleEndTimeMs(localTopTimeMs, pxPerMs, canvasHeightPx)
             val settledLayout = layoutCache.getOrCompute(
-                records = records,
+                displayItems = displayItems,
                 visStartMs = localTopTimeMs,
                 visEndMs = visEndMs,
                 pxPerMs = pxPerMs,
                 minCardHeightPx = minCardHeightPx,
                 isPinching = false
             )
-            SettledEntrySemanticsOverlay(
+            SettledDisplaySemanticsOverlay(
                 layout = settledLayout,
                 zoneId = zoneId,
+                timeSummaryCache = timeSummaryCache,
                 topTimeMs = localTopTimeMs,
                 visibleEndMs = visEndMs,
                 pxPerMs = pxPerMs,
@@ -808,7 +1276,8 @@ fun TimelineCanvas(
                 laneAreaWidthPx = laneAreaWidthPx,
                 cardGapPx = cardGapPx,
                 minTouchPx = minTouchPx,
-                onEntryClick = onEntryClick
+                onEntryClick = onEntryClick,
+                onSpaceBlockClick = onSpaceBlockClick
             )
         }
     }
@@ -824,6 +1293,7 @@ private fun measureCached(
 ): TextLayoutResult {
     val key = TitleCacheKey(text, maxWidthPx, styleBucket)
     cache.get(key)?.let { return it }
+    TimelineTraceCounters.onTextMeasurement()
     val measured = textMeasurer.measure(
         text = text,
         style = style,
@@ -836,9 +1306,10 @@ private fun measureCached(
 }
 
 @Composable
-private fun SettledEntrySemanticsOverlay(
-    layout: TimelineLayoutResult,
+private fun SettledDisplaySemanticsOverlay(
+    layout: UnifiedTimelineLayoutResult,
     zoneId: ZoneId,
+    timeSummaryCache: LruCache<String, String>,
     topTimeMs: Long,
     visibleEndMs: Long,
     pxPerMs: Double,
@@ -846,45 +1317,72 @@ private fun SettledEntrySemanticsOverlay(
     laneAreaWidthPx: Float,
     cardGapPx: Float,
     minTouchPx: Float,
-    onEntryClick: (SpaceEntry) -> Unit
+    onEntryClick: (SpaceEntry) -> Unit,
+    onSpaceBlockClick: (SpaceBlock) -> Unit
 ) {
-    val visibleEntries = remember(layout, topTimeMs, visibleEndMs) {
-        layout.entries.filter { it.drawnEndMs >= topTimeMs && it.drawnStartMs <= visibleEndMs }
+    val visibleItems = remember(layout, topTimeMs, visibleEndMs) {
+        layout.items.filter { it.drawnEndMs >= topTimeMs && it.drawnStartMs <= visibleEndMs }
     }
 
     Layout(
         content = {
-            for (placed in visibleEntries) {
-                val entry = placed.record.spaceEntry.entry
-                androidx.compose.runtime.key("e_${entry.id}") {
-                    val title = entry.label?.takeIf { it.isNotBlank() } ?: entry.action_name ?: "Entry"
-                    val timeStr = formatEntryTimeSummary(placed.record, zoneId)
-                    val valueUnit = buildValueUnitText(entry.value, entry.action_unit)
-                    val a11yDesc = buildString {
-                        append(title)
-                        append(", ")
-                        append(entry.mode.displayLabel)
-                        append(", space ")
-                        append(placed.record.spaceEntry.spaceName)
-                        append(", ")
-                        append(timeStr)
-                        if (valueUnit.isNotEmpty()) {
-                            append(", ")
-                            append(valueUnit)
+            for (placed in visibleItems) {
+                when (val item = placed.item) {
+                    is TimelineDisplayItem.Entry -> {
+                        val rec = item.record
+                        val entry = rec.spaceEntry.entry
+                        androidx.compose.runtime.key("e_${entry.id}") {
+                            val title = entry.label?.takeIf { it.isNotBlank() } ?: entry.action_name ?: "Entry"
+                            val timeStr = cachedEntryTimeSummary(timeSummaryCache, rec, zoneId)
+                            val valueUnit = buildValueUnitText(entry.value, entry.action_unit)
+                            val a11yDesc = buildString {
+                                append(title)
+                                append(", ")
+                                append(entry.mode.displayLabel)
+                                append(", space ")
+                                append(rec.spaceEntry.spaceName)
+                                append(", ")
+                                append(timeStr)
+                                if (valueUnit.isNotEmpty()) {
+                                    append(", ")
+                                    append(valueUnit)
+                                }
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .testTag("timeline_entry_${entry.id}")
+                                    .semantics {
+                                        contentDescription = a11yDesc
+                                        onClick(label = "Open entry details") {
+                                            onEntryClick(rec.spaceEntry)
+                                            true
+                                        }
+                                    }
+                            )
                         }
                     }
 
-                    Box(
-                        modifier = Modifier
-                            .testTag("timeline_entry_${entry.id}")
-                            .semantics {
-                                contentDescription = a11yDesc
-                                onClick(label = "Open entry details") {
-                                    onEntryClick(placed.record.spaceEntry)
-                                    true
-                                }
-                            }
-                    )
+                    is TimelineDisplayItem.Block -> {
+                        val block = item.block
+                        androidx.compose.runtime.key(block.id) {
+                            val timeStr = cachedBlockTimeSummary(timeSummaryCache, block, zoneId)
+                            val countText = if (block.records.size == 1) "1 entry" else "${block.records.size} entries"
+                            val a11yDesc = "${block.spaceName} block, $timeStr, $countText"
+
+                            Box(
+                                modifier = Modifier
+                                    .testTag("timeline_block_${block.spaceId}_${block.startMs}")
+                                    .semantics {
+                                        contentDescription = a11yDesc
+                                        onClick(label = "Open Space block details") {
+                                            onSpaceBlockClick(block)
+                                            true
+                                        }
+                                    }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -895,7 +1393,7 @@ private fun SettledEntrySemanticsOverlay(
 
         val placeables = ArrayList<Triple<Placeable, Int, Int>>(measurables.size)
         var idx = 0
-        for (placed in visibleEntries) {
+        for (placed in visibleItems) {
             val rect = TimelineEngine.computeCardRect(
                 placed = placed,
                 rulerWidthPx = rulerWidthPx,
@@ -927,6 +1425,30 @@ private fun SettledEntrySemanticsOverlay(
     }
 }
 
+private fun cachedEntryTimeSummary(
+    cache: LruCache<String, String>,
+    record: TimelineRecord,
+    zoneId: ZoneId
+): String {
+    val key = "e:${record.startMs}:${record.endMs}"
+    cache.get(key)?.let { return it }
+    val formatted = formatEntryTimeSummary(record, zoneId)
+    cache.put(key, formatted)
+    return formatted
+}
+
+private fun cachedBlockTimeSummary(
+    cache: LruCache<String, String>,
+    block: SpaceBlock,
+    zoneId: ZoneId
+): String {
+    val key = "b:${block.startMs}:${block.endMs}"
+    cache.get(key)?.let { return it }
+    val formatted = formatBlockTimeSummary(block, zoneId)
+    cache.put(key, formatted)
+    return formatted
+}
+
 private fun formatEntryTimeSummary(
     record: TimelineRecord,
     zoneId: ZoneId
@@ -938,6 +1460,23 @@ private fun formatEntryTimeSummary(
 
     return when {
         record.isZeroDuration -> "${startZdt.format(TIME_HH_MM_SS)} · instant"
+        startZdt.toLocalDate() != endZdt.toLocalDate() ->
+            "${startZdt.format(MIDNIGHT_DATE_FMT)} ${startZdt.format(fmt)} → ${endZdt.format(MIDNIGHT_DATE_FMT)} ${endZdt.format(fmt)}"
+        else -> "${startZdt.format(fmt)}–${endZdt.format(fmt)}"
+    }
+}
+
+private fun formatBlockTimeSummary(
+    block: SpaceBlock,
+    zoneId: ZoneId
+): String {
+    val startZdt = Instant.ofEpochMilli(block.startMs).atZone(zoneId)
+    val endZdt = Instant.ofEpochMilli(block.endMs).atZone(zoneId)
+    val useSeconds = (startZdt.second != 0 || endZdt.second != 0)
+    val fmt = if (useSeconds) TIME_HH_MM_SS else TIME_HH_MM
+
+    return when {
+        block.isZeroDuration -> "${startZdt.format(TIME_HH_MM_SS)} · instant"
         startZdt.toLocalDate() != endZdt.toLocalDate() ->
             "${startZdt.format(MIDNIGHT_DATE_FMT)} ${startZdt.format(fmt)} → ${endZdt.format(MIDNIGHT_DATE_FMT)} ${endZdt.format(fmt)}"
         else -> "${startZdt.format(fmt)}–${endZdt.format(fmt)}"

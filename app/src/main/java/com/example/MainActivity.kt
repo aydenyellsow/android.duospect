@@ -17,10 +17,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.api.OkHttpDuospectApi
 import com.example.data.auth.KeystoreEncryptedSessionStore
 import com.example.data.auth.OAuthManager
+import com.example.data.prefs.SharedPreferencesSpacePresentationStore
 import com.example.data.repo.DuospectRepository
 import com.example.ui.AuthUiState
 import com.example.ui.DuospectViewModel
+import com.example.ui.EntrySheetState
+import com.example.ui.components.ActionManagerOverlay
 import com.example.ui.components.EntryBottomSheets
+import com.example.ui.components.SpaceManagerOverlay
 import com.example.ui.screens.SignInScreen
 import com.example.ui.screens.TimelineScreen
 import com.example.ui.theme.DuospectTheme
@@ -48,6 +52,8 @@ class MainActivity : ComponentActivity() {
                 val authError by viewModel.authError.collectAsStateWithLifecycle()
                 val timelineState by viewModel.timelineState.collectAsStateWithLifecycle()
                 val sheetState by viewModel.sheetState.collectAsStateWithLifecycle()
+                val actionManagerState by viewModel.actionManagerState.collectAsStateWithLifecycle()
+                val spaceManagerState by viewModel.spaceManagerState.collectAsStateWithLifecycle()
 
                 when (val auth = authState) {
                     is AuthUiState.SignedOut, is AuthUiState.SigningIn -> {
@@ -63,27 +69,38 @@ class MainActivity : ComponentActivity() {
 
                     is AuthUiState.SignedIn -> {
                         val viewportState by viewModel.viewportState.collectAsStateWithLifecycle()
+                        val currentUserId = auth.profile?.id ?: auth.userId
+                        val formSpaceId = (sheetState as? EntrySheetState.Form)?.form?.selectedSpaceId
+
                         TimelineScreen(
                             state = timelineState,
                             viewportState = viewportState,
                             profile = auth.profile,
                             onViewportMeasured = viewModel::onViewportMeasured,
                             onViewportGestureUpdate = viewModel::onViewportGestureUpdate,
-                            onJumpToNow = viewModel::jumpToNow,
+                            onActiveDateChanged = viewModel::onActiveDateChanged,
+                            onJumpToDate = viewModel::jumpToDate,
+                            onJumpToNow = viewModel::requestSmoothReturnToNow,
                             onZoomByFactor = viewModel::zoomByFactor,
                             onScrollByViewportFraction = viewModel::scrollByViewportFraction,
                             onRefresh = { viewModel.refreshTimeline(refreshSpaces = true) },
                             onNewEntryClick = viewModel::openNewEntrySheet,
                             onEntryClick = viewModel::openEntryDetail,
+                            onSpaceBlockClick = viewModel::openSpaceBlockDetail,
                             onAmbiguousCandidatesClick = viewModel::openCandidatePicker,
+                            onSetSpaceDisplayMode = viewModel::setSpaceDisplayMode,
                             onSignOut = viewModel::signOut,
-                            onDismissNotice = viewModel::dismissNotice
+                            onDismissNotice = viewModel::dismissNotice,
+                            onOpenActionManager = { viewModel.openActionManager() },
+                            onOpenSpaceManager = { viewModel.openSpaceManager() }
                         )
 
                         EntryBottomSheets(
                             sheetState = sheetState,
                             spaces = timelineState.spaces,
-                            currentUserId = auth.profile?.id ?: auth.userId,
+                            actionColorsById = timelineState.actionColorsById,
+                            recentUsageByActionId = viewModel.recentUsageByActionForSpace(formSpaceId),
+                            currentUserId = currentUserId,
                             zoneId = timelineState.zoneId,
                             onDismiss = viewModel::closeSheet,
                             onCandidateSelected = viewModel::openEntryDetail,
@@ -91,8 +108,61 @@ class MainActivity : ComponentActivity() {
                             onDeleteConfirmed = viewModel::deleteEntry,
                             onSpaceSelected = viewModel::onFormSpaceSelected,
                             onRetryActions = viewModel::retryLoadActions,
+                            onActionQueryChanged = viewModel::onActionQueryChanged,
+                            onActionFieldFocusChanged = viewModel::onActionFieldFocusChanged,
+                            onActionSuggestionsDismissed = viewModel::onActionSuggestionsDismissed,
+                            onActionSuggestionSelected = viewModel::onActionSuggestionSelected,
+                            onClearSelectedAction = viewModel::onClearSelectedAction,
+                            onCreateActionFromQuery = viewModel::openCreateActionFromEntryForm,
                             onUpdateForm = viewModel::updateForm,
                             onSubmitForm = viewModel::submitForm
+                        )
+
+                        SpaceManagerOverlay(
+                            state = spaceManagerState,
+                            spaces = timelineState.spaces,
+                            currentUserId = currentUserId,
+                            onClose = viewModel::closeSpaceManager,
+                            onRefreshSpaces = viewModel::refreshSpacesInManager,
+                            onOpenDetail = viewModel::openSpaceDetail,
+                            onRetryDetail = viewModel::retrySpaceDetailLoad,
+                            onBackToList = viewModel::backToSpaceList,
+                            onOpenCreateDialog = viewModel::openCreateSpaceDialog,
+                            onOpenJoinDialog = viewModel::openJoinSpaceDialog,
+                            onDismissDialog = viewModel::dismissSpaceDialog,
+                            onUpdateCreateName = viewModel::updateCreateSpaceName,
+                            onSubmitCreateSpace = viewModel::submitCreateSpace,
+                            onUpdateJoinCode = viewModel::updateJoinInviteCode,
+                            onSubmitJoinSpace = viewModel::submitJoinSpace,
+                            onOpenEdit = viewModel::openEditSpaceForm,
+                            onUpdateEditForm = viewModel::updateEditSpaceForm,
+                            onCancelEdit = viewModel::cancelEditSpace,
+                            onSubmitEdit = viewModel::submitEditSpace,
+                            onLeaveSpaceConfirmed = viewModel::leaveSpaceConfirmed,
+                            onOpenActionsForSpace = { spaceId ->
+                                viewModel.closeSpaceManager()
+                                viewModel.openActionManager(spaceId)
+                            }
+                        )
+
+                        ActionManagerOverlay(
+                            state = actionManagerState,
+                            spaces = timelineState.spaces,
+                            onClose = viewModel::closeActionManager,
+                            onSelectSpace = viewModel::selectActionManagerSpace,
+                            onRetryLoad = viewModel::retryActionManagerLoad,
+                            onSearchChanged = viewModel::updateActionManagerSearch,
+                            onOpenDetail = viewModel::openActionDetail,
+                            onBackToList = viewModel::backToActionManagerList,
+                            onOpenCreate = viewModel::openActionCreateForm,
+                            onOpenEdit = viewModel::openActionEditForm,
+                            onUpdateForm = viewModel::updateActionForm,
+                            onSubmitForm = viewModel::submitActionForm,
+                            onDeleteConfirmed = viewModel::deleteActionConfirmed,
+                            onOpenSpaceManager = {
+                                viewModel.closeActionManager()
+                                viewModel.openSpaceManager()
+                            }
                         )
                     }
                 }
@@ -169,9 +239,11 @@ private class DuospectViewModelFactory(
             tokenProvider = { force -> oauthManager.getValidAccessToken(forceRefresh = force) }
         )
         val repository = DuospectRepository(api)
+        val spacePresentationStore = SharedPreferencesSpacePresentationStore(context.applicationContext)
         return DuospectViewModel(
             oauthManager = oauthManager,
-            repository = repository
+            repository = repository,
+            spacePresentationStore = spacePresentationStore
         ) as T
     }
 }

@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.net.Uri
+import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.auth.AuthExpiredException
@@ -9,20 +10,35 @@ import com.example.data.auth.OAuthManager
 import com.example.data.model.ActionItem
 import com.example.data.model.EntryItem
 import com.example.data.model.EntryMode
-import com.example.data.model.Profile
 import com.example.data.model.Space
 import com.example.data.model.SpaceEntry
-import com.example.data.model.SpaceLoadFailure
+import com.example.data.prefs.InMemorySpacePresentationStore
+import com.example.data.prefs.SpacePresentationStore
 import com.example.data.repo.DuospectRepository
 import com.example.data.repo.WindowTimelineSnapshot
 import com.example.data.repo.WriteOutcome
+import com.example.domain.ActionColorHelper
+import com.example.domain.ActionValidator
+import com.example.domain.DailySummaryEngine
+import com.example.domain.DailySummaryState
 import com.example.domain.EntryValidator
+import com.example.domain.SpaceBlock
+import com.example.domain.SpaceBlockEngine
+import com.example.domain.SpaceColorHelper
+import com.example.domain.SpaceColorPalette
+import com.example.domain.SpaceColorSlot
+import com.example.domain.SpaceDisplayMode
+import com.example.domain.SpaceValidator
 import com.example.domain.TimelineCoordinateMath
+import com.example.domain.TimelineDisplayItem
 import com.example.domain.TimelineEngine
 import com.example.domain.TimelineRecord
 import com.example.domain.ValidationResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -30,90 +46,20 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToLong
-
-sealed interface AuthUiState {
-    data object SignedOut : AuthUiState
-    data object SigningIn : AuthUiState
-    data class SignedIn(
-        val profile: Profile? = null,
-        val userId: String? = null
-    ) : AuthUiState
-}
-
-sealed interface ActionsLoadState {
-    data object Idle : ActionsLoadState
-    data object Loading : ActionsLoadState
-    data class Loaded(val actions: List<ActionItem>) : ActionsLoadState
-    data class Error(val message: String) : ActionsLoadState
-}
-
-data class EntryFormState(
-    val editingEntry: SpaceEntry? = null,
-    val selectedSpaceId: String? = null,
-    val selectedActionId: String? = null,
-    val mode: EntryMode = EntryMode.RETROSPECT,
-    val labelText: String = "",
-    val valueText: String = "1",
-    val startInstant: Instant,
-    val endInstant: Instant,
-    val entryMdText: String = "",
-    val metadataText: String = "",
-    val metadataExpanded: Boolean = false,
-    val actionsState: ActionsLoadState = ActionsLoadState.Idle,
-    val fieldErrors: Map<String, String> = emptyMap(),
-    val submitError: String? = null,
-    val isSubmitting: Boolean = false
-)
-
-sealed interface EntrySheetState {
-    data object Closed : EntrySheetState
-    data class CandidatePicker(
-        val candidates: List<TimelineRecord>
-    ) : EntrySheetState
-
-    data class Detail(
-        val spaceEntry: SpaceEntry,
-        val isDeleting: Boolean = false,
-        val deleteError: String? = null
-    ) : EntrySheetState
-
-    data class Form(val form: EntryFormState) : EntrySheetState
-}
-
-data class TimelineViewportState(
-    val topTimeMs: Long,
-    val dpPerSecond: Double,
-    val viewportHeightDp: Float = 680f,
-    val hasInitializedViewport: Boolean = false
-) {
-    fun visibleDurationMs(): Long {
-        val sec = (viewportHeightDp.coerceAtLeast(120f).toDouble() / dpPerSecond.coerceAtLeast(1e-6))
-        return (sec * 1000.0).roundToLong().coerceAtLeast(1000L)
-    }
-
-    fun visibleEndTimeMs(): Long = topTimeMs + visibleDurationMs()
-}
-
-data class TimelineUiState(
-    val zoneId: ZoneId = ZoneId.systemDefault(),
-    val isLoading: Boolean = false,
-    val spaces: List<Space> = emptyList(),
-    val records: List<TimelineRecord> = emptyList(),
-    val partialFailures: List<SpaceLoadFailure> = emptyList(),
-    val hasNoSpaces: Boolean = false,
-    val errorMessage: String? = null,
-    val noticeMessage: String? = null,
-    val retainedChunkCount: Int = 0,
-    val evictedChunkCount: Int = 0
-)
 
 class DuospectViewModel(
     private val oauthManager: OAuthManager,
     private val repository: DuospectRepository,
     private val clockNowMillis: () -> Long = { System.currentTimeMillis() },
-    private val zoneProvider: () -> ZoneId = { ZoneId.systemDefault() }
+    private val zoneProvider: () -> ZoneId = { ZoneId.systemDefault() },
+    private val spacePresentationStore: SpacePresentationStore = InMemorySpacePresentationStore()
 ) : ViewModel() {
 
     private val _authState = MutableStateFlow<AuthUiState>(
@@ -130,9 +76,12 @@ class DuospectViewModel(
 
     private val initialDpPerSecond = TimelineCoordinateMath.defaultDpPerSecond(680f)
     private val initialNow = clockNowMillis()
+    private val initialTopMs = initialNow - (2.4 * 3600.0 * 1000.0).roundToLong()
+    private val initialZone = zoneProvider()
+    private val initialDate = Instant.ofEpochMilli(initialTopMs).atZone(initialZone).toLocalDate()
     private val _viewportState = MutableStateFlow(
         TimelineViewportState(
-            topTimeMs = initialNow - (2.4 * 3600.0 * 1000.0).roundToLong(),
+            topTimeMs = initialTopMs,
             dpPerSecond = initialDpPerSecond,
             viewportHeightDp = 680f,
             hasInitializedViewport = false
@@ -141,22 +90,55 @@ class DuospectViewModel(
     val viewportState: StateFlow<TimelineViewportState> = _viewportState.asStateFlow()
 
     private val _timelineState = MutableStateFlow(
-        TimelineUiState(zoneId = zoneProvider())
+        TimelineUiState(
+            zoneId = initialZone,
+            activeDate = initialDate,
+            dailySummary = DailySummaryEngine.compute(
+                date = initialDate,
+                zoneId = initialZone,
+                records = emptyList(),
+                spaceModes = emptyMap(),
+                isLoading = true
+            )
+        )
     )
     val timelineState: StateFlow<TimelineUiState> = _timelineState.asStateFlow()
 
     private val _sheetState = MutableStateFlow<EntrySheetState>(EntrySheetState.Closed)
     val sheetState: StateFlow<EntrySheetState> = _sheetState.asStateFlow()
 
+    private val _actionManagerState = MutableStateFlow<ActionManagerState>(ActionManagerState.Closed)
+    val actionManagerState: StateFlow<ActionManagerState> = _actionManagerState.asStateFlow()
+
+    private val _spaceManagerState = MutableStateFlow<SpaceManagerState>(SpaceManagerState.Closed)
+    val spaceManagerState: StateFlow<SpaceManagerState> = _spaceManagerState.asStateFlow()
+
     private val actionsCache = mutableMapOf<String, List<ActionItem>>()
     private var windowLoadJob: Job? = null
     private var prefetchJob: Job? = null
     private var debounceLoadJob: Job? = null
     private var actionsLoadJob: Job? = null
+    private var batchActionsJob: Job? = null
+    private var managerActionsLoadJob: Job? = null
+    private var spaceDetailLoadJob: Job? = null
     private var windowGeneration: Long = 0L
+    private var jumpRequestSeq: Long = 0L
+    private var viewportCommandSeq: Long = 0L
     private var lastLoadedStartChunk: Long? = null
     private var lastLoadedEndChunk: Long? = null
+    private var activeLoadChunkRange: LongRange? = null
     private var lastTravelDirection: Int = 0
+
+    private var lastDisplayBuildRecordsRef: List<TimelineRecord>? = null
+    private var lastDisplayBuildModes: Map<String, SpaceDisplayMode>? = null
+    private var lastBuiltDisplayItems: List<TimelineDisplayItem> = emptyList()
+
+    private var lastSummaryDate: LocalDate? = null
+    private var lastSummaryZoneId: ZoneId? = null
+    private var lastSummaryRecordsRef: List<TimelineRecord>? = null
+    private var lastSummaryIncludedSpaces: Set<String>? = null
+    private var lastSummaryColors: Map<String, SpaceColorPalette>? = null
+    private var lastComputedSummary: DailySummaryState? = null
 
     init {
         if (oauthManager.hasActiveSession()) {
@@ -219,6 +201,9 @@ class DuospectViewModel(
         prefetchJob?.cancel()
         debounceLoadJob?.cancel()
         actionsLoadJob?.cancel()
+        batchActionsJob?.cancel()
+        managerActionsLoadJob?.cancel()
+        spaceDetailLoadJob?.cancel()
         oauthManager.signOut()
         viewModelScope.launch { clearTimelineMemory() }
         _authError.value = null
@@ -235,32 +220,32 @@ class DuospectViewModel(
             val defaultScale = TimelineCoordinateMath.defaultDpPerSecond(viewportHeightDp)
             val nowMs = clockNowMillis()
             val spanMs = (viewportHeightDp / defaultScale * 1000.0).roundToLong()
+            val newTop = nowMs - (spanMs * 0.30).roundToLong()
             _viewportState.value = current.copy(
-                topTimeMs = nowMs - (spanMs * 0.30).roundToLong(),
+                topTimeMs = newTop,
                 dpPerSecond = defaultScale,
                 viewportHeightDp = viewportHeightDp,
-                hasInitializedViewport = true
+                hasInitializedViewport = true,
+                viewportCommandVersion = ++viewportCommandSeq
             )
+            syncActiveDateFromTop(newTop)
             if (_authState.value is AuthUiState.SignedIn) {
                 scheduleWindowLoad(debounceMs = 0L, direction = 0)
             }
         } else if (kotlin.math.abs(current.viewportHeightDp - viewportHeightDp) > 1f) {
-            // Across rotation or split-screen resize, preserve topTimeMs and clamp scale cleanly
             val clampedScale = current.dpPerSecond.coerceIn(minDp, maxDp)
+            val scaleChanged = kotlin.math.abs(clampedScale - current.dpPerSecond) > 1e-9
             _viewportState.value = current.copy(
                 dpPerSecond = clampedScale,
-                viewportHeightDp = viewportHeightDp
+                viewportHeightDp = viewportHeightDp,
+                viewportCommandVersion = if (scaleChanged) ++viewportCommandSeq else current.viewportCommandVersion
             )
             if (_authState.value is AuthUiState.SignedIn) {
-                scheduleWindowLoad(debounceMs = 0L, direction = 0)
+                scheduleWindowLoadIfNeeded(debounceMs = 0L, direction = 0)
             }
         }
     }
 
-    /**
-     * Called when the viewport settles or when scrolling crosses loaded chunk bounds.
-     * Never runs inside the active gesture loop when chunks are already cached.
-     */
     fun onViewportGestureUpdate(
         topTimeMs: Long,
         dpPerSecond: Double,
@@ -280,25 +265,93 @@ class DuospectViewModel(
         _viewportState.value = prev.copy(
             topTimeMs = topTimeMs,
             dpPerSecond = clampedDp,
-            hasInitializedViewport = true
+            hasInitializedViewport = true,
+            pendingJump = if (prev.pendingJump != null && !isGestureActive) null else prev.pendingJump
         )
+        syncActiveDateFromTop(topTimeMs)
 
-        val newStart = topTimeMs
-        val newEnd = _viewportState.value.visibleEndTimeMs()
-        val needChunkStart = DuospectRepository.chunkIndexFor(newStart - DuospectRepository.DEFAULT_BUFFER_MS)
-        val needChunkEnd = DuospectRepository.chunkIndexFor(newEnd + DuospectRepository.DEFAULT_BUFFER_MS)
+        scheduleWindowLoadIfNeeded(
+            debounceMs = if (isGestureActive) 120L else 20L,
+            direction = direction
+        )
+    }
 
-        val crossesLoadedBounds = lastLoadedStartChunk == null ||
-            lastLoadedEndChunk == null ||
-            needChunkStart < lastLoadedStartChunk!! ||
-            needChunkEnd > lastLoadedEndChunk!!
-
-        if (crossesLoadedBounds) {
-            scheduleWindowLoad(
-                debounceMs = if (isGestureActive) 120L else 20L,
-                direction = direction
+    fun onActiveDateChanged(topDate: LocalDate) {
+        val zoneId = zoneProvider()
+        val current = _timelineState.value
+        if (current.activeDate == topDate && current.zoneId == zoneId) return
+        val dir = when {
+            topDate.isBefore(current.activeDate) -> -1
+            topDate.isAfter(current.activeDate) -> 1
+            else -> lastTravelDirection
+        }
+        lastTravelDirection = dir
+        val dayLoaded = isDayFullyLoaded(topDate, zoneId)
+        val summary = computeDailySummaryMemoized(
+            date = topDate,
+            zoneId = zoneId,
+            records = current.records,
+            spaceModes = current.spaceModes,
+            spaceColorsById = current.spaceColorsById,
+            isLoading = current.isLoading || !dayLoaded,
+            hasError = current.errorMessage != null
+        )
+        _timelineState.update {
+            it.copy(
+                zoneId = zoneId,
+                activeDate = topDate,
+                dailySummary = summary
             )
         }
+        if (_authState.value is AuthUiState.SignedIn && !dayLoaded) {
+            scheduleWindowLoad(debounceMs = 40L, direction = dir)
+        }
+    }
+
+    fun jumpToDate(date: LocalDate) {
+        val current = _viewportState.value
+        val zoneId = zoneProvider()
+        val currentTopZdt = Instant.ofEpochMilli(current.topTimeMs).atZone(zoneId)
+        val targetTopMs = ZonedDateTime.of(date, currentTopZdt.toLocalTime(), zoneId).toInstant().toEpochMilli()
+        val dir = if (targetTopMs < current.topTimeMs) -1 else 1
+        lastTravelDirection = dir
+        _viewportState.value = current.copy(
+            topTimeMs = targetTopMs,
+            hasInitializedViewport = true,
+            viewportCommandVersion = ++viewportCommandSeq,
+            pendingJump = null
+        )
+        val dayLoaded = isDayFullyLoaded(date, zoneId)
+        _timelineState.update { st ->
+            st.copy(
+                zoneId = zoneId,
+                activeDate = date,
+                dailySummary = computeDailySummaryMemoized(
+                    date = date,
+                    zoneId = zoneId,
+                    records = st.records,
+                    spaceModes = st.spaceModes,
+                    spaceColorsById = st.spaceColorsById,
+                    isLoading = !dayLoaded,
+                    hasError = st.errorMessage != null
+                )
+            )
+        }
+        scheduleWindowLoadIfNeeded(debounceMs = 0L, direction = dir)
+    }
+
+    fun jumpToTimeMs(targetTopMs: Long) {
+        val current = _viewportState.value
+        val dir = if (targetTopMs < current.topTimeMs) -1 else 1
+        lastTravelDirection = dir
+        _viewportState.value = current.copy(
+            topTimeMs = targetTopMs,
+            hasInitializedViewport = true,
+            viewportCommandVersion = ++viewportCommandSeq,
+            pendingJump = null
+        )
+        syncActiveDateFromTop(targetTopMs)
+        scheduleWindowLoadIfNeeded(debounceMs = 0L, direction = dir)
     }
 
     fun jumpToNow() {
@@ -309,9 +362,92 @@ class DuospectViewModel(
         val dir = if (targetTop < current.topTimeMs) -1 else 1
         _viewportState.value = current.copy(
             topTimeMs = targetTop,
+            hasInitializedViewport = true,
+            viewportCommandVersion = ++viewportCommandSeq,
+            pendingJump = null
+        )
+        syncActiveDateFromTop(targetTop)
+        scheduleWindowLoadIfNeeded(debounceMs = 0L, direction = dir)
+    }
+
+    fun requestSmoothReturnToNow() {
+        val current = _viewportState.value
+        val nowMs = clockNowMillis()
+        val spanMs = current.visibleDurationMs()
+        val targetTop = nowMs - (spanMs * 0.30).roundToLong()
+        val targetEnd = targetTop + spanMs
+        val dir = if (targetTop < current.topTimeMs) -1 else 1
+        val zoneId = zoneProvider()
+        val targetDate = Instant.ofEpochMilli(targetTop).atZone(zoneId).toLocalDate()
+        val (dayStart, dayEnd) = dayBoundsMs(targetDate, zoneId)
+
+        _viewportState.value = current.copy(
+            pendingJump = TimelineJumpRequest(
+                requestId = ++jumpRequestSeq,
+                targetTopMs = targetTop
+            ),
             hasInitializedViewport = true
         )
-        scheduleWindowLoadIfNeeded(debounceMs = 0L, direction = dir)
+        val dayLoaded = isDayFullyLoaded(targetDate, zoneId)
+        _timelineState.update { st ->
+            st.copy(
+                zoneId = zoneId,
+                activeDate = targetDate,
+                dailySummary = computeDailySummaryMemoized(
+                    date = targetDate,
+                    zoneId = zoneId,
+                    records = st.records,
+                    spaceModes = st.spaceModes,
+                    spaceColorsById = st.spaceColorsById,
+                    isLoading = !dayLoaded,
+                    hasError = st.errorMessage != null
+                )
+            )
+        }
+        val reqStart = min(targetTop - DuospectRepository.DEFAULT_BUFFER_MS, dayStart)
+        val reqEnd = max(targetEnd + DuospectRepository.DEFAULT_BUFFER_MS, (dayEnd - 1L).coerceAtLeast(dayStart))
+        if (!repository.isRangeLoadedSync(reqStart, reqEnd)) {
+            windowLoadJob?.cancel()
+            debounceLoadJob?.cancel()
+            loadWindowForBounds(
+                visStart = targetTop,
+                visEnd = targetEnd,
+                activeDate = targetDate,
+                refreshSpaces = false,
+                forceReloadVisible = false,
+                direction = dir
+            )
+        }
+    }
+
+    fun setSpaceDisplayMode(spaceId: String, mode: SpaceDisplayMode) {
+        val accountKey = currentAccountKey()
+        spacePresentationStore.saveMode(accountKey, spaceId, mode)
+        _timelineState.update { st ->
+            val updatedModes = st.spaceModes.toMutableMap().apply {
+                put(spaceId, mode)
+            }
+            val displayItems = buildDisplayItemsMemoized(st.records, updatedModes)
+            val allHidden = st.spaces.isNotEmpty() && st.spaces.all { sp ->
+                (updatedModes[sp.id] ?: SpaceDisplayMode.ON) == SpaceDisplayMode.OFF
+            }
+            val dayLoaded = isDayFullyLoaded(st.activeDate, st.zoneId)
+            val summary = computeDailySummaryMemoized(
+                date = st.activeDate,
+                zoneId = st.zoneId,
+                records = st.records,
+                spaceModes = updatedModes,
+                spaceColorsById = st.spaceColorsById,
+                isLoading = st.isLoading || !dayLoaded,
+                hasError = st.errorMessage != null
+            )
+            st.copy(
+                spaceModes = updatedModes,
+                displayItems = displayItems,
+                allSpacesHidden = allHidden,
+                dailySummary = summary
+            )
+        }
     }
 
     fun zoomByFactor(factor: Double, anchorRatioY: Float = 0.5f) {
@@ -331,8 +467,11 @@ class DuospectViewModel(
         _viewportState.value = current.copy(
             topTimeMs = newTop,
             dpPerSecond = newDp,
-            hasInitializedViewport = true
+            hasInitializedViewport = true,
+            viewportCommandVersion = ++viewportCommandSeq,
+            pendingJump = null
         )
+        syncActiveDateFromTop(newTop)
         scheduleWindowLoadIfNeeded(debounceMs = 40L, direction = 0)
     }
 
@@ -343,16 +482,26 @@ class DuospectViewModel(
         val dir = if (deltaMs < 0L) -1 else 1
         _viewportState.value = current.copy(
             topTimeMs = newTop,
-            hasInitializedViewport = true
+            hasInitializedViewport = true,
+            viewportCommandVersion = ++viewportCommandSeq,
+            pendingJump = null
         )
+        syncActiveDateFromTop(newTop)
         scheduleWindowLoadIfNeeded(debounceMs = 40L, direction = dir)
     }
 
     private fun scheduleWindowLoadIfNeeded(debounceMs: Long, direction: Int) {
         val vp = _viewportState.value
-        val needStart = DuospectRepository.chunkIndexFor(vp.topTimeMs - DuospectRepository.DEFAULT_BUFFER_MS)
-        val needEnd = DuospectRepository.chunkIndexFor(vp.visibleEndTimeMs() + DuospectRepository.DEFAULT_BUFFER_MS)
-        val crosses = lastLoadedStartChunk == null ||
+        val zoneId = zoneProvider()
+        val activeDate = _timelineState.value.activeDate
+        val (dayStart, dayEnd) = dayBoundsMs(activeDate, zoneId)
+        val effectiveStart = min(vp.topTimeMs - DuospectRepository.DEFAULT_BUFFER_MS, dayStart)
+        val effectiveEnd = max(vp.visibleEndTimeMs() + DuospectRepository.DEFAULT_BUFFER_MS, (dayEnd - 1L).coerceAtLeast(dayStart))
+        val needStart = DuospectRepository.chunkIndexFor(effectiveStart)
+        val needEnd = DuospectRepository.chunkIndexFor(effectiveEnd)
+        val rangeReady = repository.isRangeLoadedSync(effectiveStart, effectiveEnd)
+        val crosses = !rangeReady ||
+            lastLoadedStartChunk == null ||
             lastLoadedEndChunk == null ||
             needStart < lastLoadedStartChunk!! ||
             needEnd > lastLoadedEndChunk!!
@@ -411,19 +560,68 @@ class DuospectViewModel(
         forceReloadVisible: Boolean,
         direction: Int
     ) {
-        windowLoadJob?.cancel()
-        prefetchJob?.cancel()
-        val generation = ++windowGeneration
         val vp = _viewportState.value
-        val visStart = vp.topTimeMs
-        val visEnd = vp.visibleEndTimeMs()
         val zoneId = zoneProvider()
+        val activeDate = _timelineState.value.activeDate
+        loadWindowForBounds(
+            visStart = vp.topTimeMs,
+            visEnd = vp.visibleEndTimeMs(),
+            activeDate = activeDate,
+            refreshSpaces = refreshSpaces,
+            forceReloadVisible = forceReloadVisible,
+            direction = direction
+        )
+    }
 
-        _timelineState.update {
-            it.copy(
+    private fun loadWindowForBounds(
+        visStart: Long,
+        visEnd: Long,
+        activeDate: LocalDate,
+        refreshSpaces: Boolean,
+        forceReloadVisible: Boolean,
+        direction: Int
+    ) {
+        val zoneId = zoneProvider()
+        val (dayStart, dayEnd) = dayBoundsMs(activeDate, zoneId)
+        val reqEnd = (dayEnd - 1L).coerceAtLeast(dayStart)
+        val effectiveStart = min(visStart - DuospectRepository.DEFAULT_BUFFER_MS, dayStart)
+        val effectiveEnd = max(visEnd + DuospectRepository.DEFAULT_BUFFER_MS, reqEnd)
+        val needFirst = DuospectRepository.chunkIndexFor(effectiveStart)
+        val needLast = DuospectRepository.chunkIndexFor(effectiveEnd)
+
+        if (!forceReloadVisible &&
+            !refreshSpaces &&
+            windowLoadJob?.isActive == true &&
+            activeLoadChunkRange != null &&
+            needFirst >= activeLoadChunkRange!!.first &&
+            needLast <= activeLoadChunkRange!!.last
+        ) {
+            return
+        }
+
+        windowLoadJob?.cancel()
+        if (forceReloadVisible || refreshSpaces) {
+            prefetchJob?.cancel()
+        }
+        activeLoadChunkRange = needFirst..needLast
+        val generation = ++windowGeneration
+
+        _timelineState.update { st ->
+            val dayAlreadyLoaded = !forceReloadVisible && isDayFullyLoaded(activeDate, zoneId)
+            st.copy(
                 zoneId = zoneId,
+                activeDate = activeDate,
                 isLoading = true,
-                errorMessage = null
+                errorMessage = null,
+                dailySummary = computeDailySummaryMemoized(
+                    date = activeDate,
+                    zoneId = zoneId,
+                    records = st.records,
+                    spaceModes = st.spaceModes,
+                    spaceColorsById = st.spaceColorsById,
+                    isLoading = !dayAlreadyLoaded,
+                    hasError = false
+                )
             )
         }
 
@@ -434,42 +632,53 @@ class DuospectViewModel(
                     visibleEndMs = visEnd,
                     bufferMs = DuospectRepository.DEFAULT_BUFFER_MS,
                     refreshSpaces = refreshSpaces,
-                    forceReloadVisible = forceReloadVisible
+                    forceReloadVisible = forceReloadVisible,
+                    requiredStartMs = dayStart,
+                    requiredEndMs = reqEnd
                 )
                 if (generation != windowGeneration) return@launch
 
-                applySnapshot(snapshot)
-                lastLoadedStartChunk = DuospectRepository.chunkIndexFor(visStart - DuospectRepository.DEFAULT_BUFFER_MS)
-                lastLoadedEndChunk = DuospectRepository.chunkIndexFor(visEnd + DuospectRepository.DEFAULT_BUFFER_MS)
+                activeLoadChunkRange = null
+                applySnapshot(snapshot, forceRefreshActions = refreshSpaces)
+                lastLoadedStartChunk = needFirst
+                lastLoadedEndChunk = needLast
 
                 if (snapshot is WindowTimelineSnapshot.Ready) {
-                    launchPrefetch(generation, direction)
+                    launchPrefetch(generation, direction, visStart, visEnd, dayStart, reqEnd)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: AuthExpiredException) {
                 if (generation == windowGeneration) {
+                    activeLoadChunkRange = null
                     handleSessionExpired(e.message)
                 }
             }
         }
     }
 
-    private fun launchPrefetch(generation: Long, direction: Int) {
+    private fun launchPrefetch(
+        generation: Long,
+        direction: Int,
+        visStart: Long,
+        visEnd: Long,
+        requiredStartMs: Long,
+        requiredEndMs: Long
+    ) {
+        prefetchJob?.cancel()
         prefetchJob = viewModelScope.launch {
             try {
-                val vp = _viewportState.value
-                val visStart = vp.topTimeMs
-                val visEnd = vp.visibleEndTimeMs()
                 val snapshot = repository.prefetchAdjacent(
                     visibleStartMs = visStart,
                     visibleEndMs = visEnd,
                     bufferMs = DuospectRepository.DEFAULT_BUFFER_MS,
-                    direction = direction
+                    direction = direction,
+                    requiredStartMs = requiredStartMs,
+                    requiredEndMs = requiredEndMs
                 ) ?: return@launch
 
                 if (generation != windowGeneration) return@launch
-                applySnapshot(snapshot)
+                applySnapshot(snapshot, forceRefreshActions = false)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: AuthExpiredException) {
@@ -482,14 +691,48 @@ class DuospectViewModel(
         }
     }
 
-    private fun applySnapshot(snapshot: WindowTimelineSnapshot) {
+    private fun applySnapshot(
+        snapshot: WindowTimelineSnapshot,
+        forceRefreshActions: Boolean
+    ) {
         when (snapshot) {
             is WindowTimelineSnapshot.Ready -> {
-                _timelineState.update {
-                    it.copy(
+                val validIds = snapshot.spaces.mapTo(HashSet()) { it.id }
+                actionsCache.keys.retainAll(validIds)
+
+                val savedModes = spacePresentationStore.loadModes(currentAccountKey())
+                val resolvedModes = LinkedHashMap<String, SpaceDisplayMode>(snapshot.spaces.size)
+                for (space in snapshot.spaces) {
+                    resolvedModes[space.id] = savedModes[space.id] ?: SpaceDisplayMode.ON
+                }
+                val displayItems = buildDisplayItemsMemoized(snapshot.records, resolvedModes)
+                val allHidden = snapshot.spaces.isNotEmpty() && snapshot.spaces.all { sp ->
+                    resolvedModes[sp.id] == SpaceDisplayMode.OFF
+                }
+
+                val (bySpace, colorsById) = buildActionsStateMaps()
+                val spaceColors = SpaceColorHelper.buildColorMap(snapshot.spaces)
+                _timelineState.update { st ->
+                    val dayLoaded = isDayFullyLoaded(st.activeDate, st.zoneId)
+                    st.copy(
                         isLoading = false,
                         spaces = snapshot.spaces,
                         records = snapshot.records,
+                        spaceModes = resolvedModes,
+                        displayItems = displayItems,
+                        allSpacesHidden = allHidden,
+                        spaceColorsById = spaceColors,
+                        dailySummary = computeDailySummaryMemoized(
+                            date = st.activeDate,
+                            zoneId = st.zoneId,
+                            records = snapshot.records,
+                            spaceModes = resolvedModes,
+                            spaceColorsById = spaceColors,
+                            isLoading = !dayLoaded,
+                            hasError = snapshot.visibleAllFailedError != null
+                        ),
+                        actionsBySpace = bySpace,
+                        actionColorsById = colorsById,
                         partialFailures = snapshot.visibleFailures,
                         hasNoSpaces = false,
                         errorMessage = snapshot.visibleAllFailedError,
@@ -497,14 +740,42 @@ class DuospectViewModel(
                         evictedChunkCount = snapshot.evictedChunkCount
                     )
                 }
+
+                val targetSpaceIds = if (forceRefreshActions) {
+                    snapshot.spaces.map { it.id }
+                } else {
+                    snapshot.spaces.map { it.id }.filter { !actionsCache.containsKey(it) }
+                }
+                if (targetSpaceIds.isNotEmpty()) {
+                    batchLoadActionsForSpaces(targetSpaceIds)
+                }
             }
 
             is WindowTimelineSnapshot.NoSpaces -> {
-                _timelineState.update {
-                    it.copy(
+                actionsCache.clear()
+                lastDisplayBuildRecordsRef = null
+                lastDisplayBuildModes = null
+                lastBuiltDisplayItems = emptyList()
+                _timelineState.update { st ->
+                    st.copy(
                         isLoading = false,
                         spaces = emptyList(),
                         records = emptyList(),
+                        spaceModes = emptyMap(),
+                        displayItems = emptyList(),
+                        allSpacesHidden = false,
+                        spaceColorsById = emptyMap(),
+                        dailySummary = computeDailySummaryMemoized(
+                            date = st.activeDate,
+                            zoneId = st.zoneId,
+                            records = emptyList(),
+                            spaceModes = emptyMap(),
+                            spaceColorsById = emptyMap(),
+                            isLoading = false,
+                            hasError = false
+                        ),
+                        actionsBySpace = emptyMap(),
+                        actionColorsById = emptyMap(),
                         partialFailures = emptyList(),
                         hasNoSpaces = true,
                         errorMessage = null
@@ -513,15 +784,197 @@ class DuospectViewModel(
             }
 
             is WindowTimelineSnapshot.SpacesFailure -> {
-                _timelineState.update {
-                    it.copy(
+                _timelineState.update { st ->
+                    st.copy(
                         isLoading = false,
-                        errorMessage = snapshot.message
+                        errorMessage = snapshot.message,
+                        dailySummary = computeDailySummaryMemoized(
+                            date = st.activeDate,
+                            zoneId = st.zoneId,
+                            records = st.records,
+                            spaceModes = st.spaceModes,
+                            spaceColorsById = st.spaceColorsById,
+                            isLoading = false,
+                            hasError = true
+                        )
                     )
                 }
             }
         }
     }
+
+    private fun buildDisplayItemsMemoized(
+        records: List<TimelineRecord>,
+        modes: Map<String, SpaceDisplayMode>
+    ): List<TimelineDisplayItem> {
+        if (lastDisplayBuildRecordsRef === records && lastDisplayBuildModes == modes) {
+            return lastBuiltDisplayItems
+        }
+        val built = SpaceBlockEngine.buildDisplayItems(records, modes)
+        lastDisplayBuildRecordsRef = records
+        lastDisplayBuildModes = modes.toMap()
+        lastBuiltDisplayItems = built
+        return built
+    }
+
+    private fun computeDailySummaryMemoized(
+        date: LocalDate,
+        zoneId: ZoneId,
+        records: List<TimelineRecord>,
+        spaceModes: Map<String, SpaceDisplayMode>,
+        spaceColorsById: Map<String, SpaceColorPalette>,
+        isLoading: Boolean,
+        hasError: Boolean
+    ): DailySummaryState {
+        // Normalize space inclusion (ON and BLOCK are equivalent for gradient and totals; OFF is excluded).
+        val includedSpaces = buildSet {
+            for (rec in records) {
+                val sid = rec.spaceEntry.entry.space_id
+                if ((spaceModes[sid] ?: SpaceDisplayMode.ON) != SpaceDisplayMode.OFF) {
+                    add(sid)
+                }
+            }
+            for ((sid, m) in spaceModes) {
+                if (m != SpaceDisplayMode.OFF) add(sid)
+            }
+        }
+
+        val cached = lastComputedSummary
+        if (cached != null &&
+            lastSummaryDate == date &&
+            lastSummaryZoneId == zoneId &&
+            lastSummaryRecordsRef === records &&
+            lastSummaryIncludedSpaces == includedSpaces &&
+            lastSummaryColors == spaceColorsById
+        ) {
+            return if (cached.isLoading == isLoading && cached.hasError == hasError) {
+                cached
+            } else {
+                cached.copy(isLoading = isLoading, hasError = hasError)
+            }
+        }
+        val computed = DailySummaryEngine.compute(
+            date = date,
+            zoneId = zoneId,
+            records = records,
+            spaceModes = spaceModes,
+            isLoading = isLoading,
+            hasError = hasError,
+            spaceColorsById = spaceColorsById
+        )
+        lastSummaryDate = date
+        lastSummaryZoneId = zoneId
+        lastSummaryRecordsRef = records
+        lastSummaryIncludedSpaces = includedSpaces
+        lastSummaryColors = spaceColorsById
+        lastComputedSummary = computed
+        return computed
+    }
+
+    private fun currentAccountKey(): String {
+        val auth = _authState.value as? AuthUiState.SignedIn ?: return "default"
+        return auth.profile?.id ?: auth.userId ?: "default"
+    }
+
+    private fun syncActiveDateFromTop(topTimeMs: Long) {
+        val zoneId = zoneProvider()
+        val nextDate = Instant.ofEpochMilli(topTimeMs).atZone(zoneId).toLocalDate()
+        val current = _timelineState.value
+        if (current.activeDate != nextDate || current.zoneId != zoneId) {
+            val dayLoaded = isDayFullyLoaded(nextDate, zoneId)
+            _timelineState.update { st ->
+                st.copy(
+                    zoneId = zoneId,
+                    activeDate = nextDate,
+                    dailySummary = computeDailySummaryMemoized(
+                        date = nextDate,
+                        zoneId = zoneId,
+                        records = st.records,
+                        spaceModes = st.spaceModes,
+                        spaceColorsById = st.spaceColorsById,
+                        isLoading = st.isLoading || !dayLoaded,
+                        hasError = st.errorMessage != null
+                    )
+                )
+            }
+        }
+    }
+
+    private fun dayBoundsMs(date: LocalDate, zoneId: ZoneId): Pair<Long, Long> {
+        val dayStart = date.atStartOfDay(zoneId).toInstant().toEpochMilli()
+        val dayEnd = date.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
+        return dayStart to dayEnd
+    }
+
+    private fun isDayFullyLoaded(date: LocalDate, zoneId: ZoneId): Boolean {
+        val (dayStart, dayEnd) = dayBoundsMs(date, zoneId)
+        return repository.isRangeLoadedSync(dayStart, (dayEnd - 1L).coerceAtLeast(dayStart))
+    }
+
+    private fun batchLoadActionsForSpaces(spaceIds: List<String>) {
+        batchActionsJob?.cancel()
+        batchActionsJob = viewModelScope.launch {
+            try {
+                val loadedMap = repository.loadActionsForSpaces(spaceIds)
+                if (loadedMap.isNotEmpty()) {
+                    for ((spaceId, list) in loadedMap) {
+                        actionsCache[spaceId] = list.sortedBy { it.name.lowercase(Locale.getDefault()) }
+                    }
+                    publishActionsToTimelineState()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AuthExpiredException) {
+                handleSessionExpired(e.message)
+            } catch (_: Exception) {
+                // Non-fatal: timeline falls back to monochrome if actions failed to load
+            }
+        }
+    }
+
+    private fun buildActionsStateMaps(): Pair<Map<String, List<ActionItem>>, Map<String, Color>> {
+        val bySpace = LinkedHashMap<String, List<ActionItem>>(actionsCache.size)
+        val colors = HashMap<String, Color>()
+        for ((spaceId, list) in actionsCache) {
+            bySpace[spaceId] = list
+            for (action in list) {
+                val parsed = ActionColorHelper.resolveActionColor(action)
+                if (parsed != null) {
+                    colors[action.id] = parsed
+                }
+            }
+        }
+        return bySpace to colors
+    }
+
+    private fun publishActionsToTimelineState() {
+        val (bySpace, colors) = buildActionsStateMaps()
+        _timelineState.update {
+            it.copy(
+                actionsBySpace = bySpace,
+                actionColorsById = colors
+            )
+        }
+    }
+
+    fun recentUsageByActionForSpace(spaceId: String?): Map<String, Long> {
+        if (spaceId == null) return emptyMap()
+        val records = _timelineState.value.records
+        if (records.isEmpty()) return emptyMap()
+        val result = HashMap<String, Long>()
+        for (rec in records) {
+            val entry = rec.spaceEntry.entry
+            if (entry.space_id == spaceId) {
+                val prev = result[entry.action_id]
+                if (prev == null || rec.startMs > prev) {
+                    result[entry.action_id] = rec.startMs
+                }
+            }
+        }
+        return result
+    }
+
+    // ---- Entry Sheet & Autocomplete Flows ----
 
     fun openNewEntrySheet() {
         val spaces = _timelineState.value.spaces
@@ -539,6 +992,8 @@ class DuospectViewModel(
             editingEntry = null,
             selectedSpaceId = preselectedSpaceId,
             selectedActionId = null,
+            actionQueryText = "",
+            actionSuggestionsExpanded = false,
             mode = EntryMode.RETROSPECT,
             labelText = "",
             valueText = "1",
@@ -556,9 +1011,11 @@ class DuospectViewModel(
     }
 
     fun openCandidatePicker(candidates: List<TimelineRecord>) {
-        _sheetState.value = EntrySheetState.CandidatePicker(
-            candidates = candidates
-        )
+        _sheetState.value = EntrySheetState.CandidatePicker(candidates = candidates)
+    }
+
+    fun openSpaceBlockDetail(block: SpaceBlock) {
+        _sheetState.value = EntrySheetState.SpaceBlockDetail(block = block)
     }
 
     fun openEntryDetail(spaceEntry: SpaceEntry) {
@@ -575,6 +1032,8 @@ class DuospectViewModel(
             editingEntry = spaceEntry,
             selectedSpaceId = entry.space_id,
             selectedActionId = entry.action_id,
+            actionQueryText = entry.action_name ?: "Action",
+            actionSuggestionsExpanded = false,
             mode = entry.mode,
             labelText = entry.label.orEmpty(),
             valueText = formatNumericValue(entry.value),
@@ -618,12 +1077,72 @@ class DuospectViewModel(
             current.copy(
                 selectedSpaceId = spaceId,
                 selectedActionId = null,
+                actionQueryText = "",
+                actionSuggestionsExpanded = false,
                 fieldErrors = updatedErrors,
                 submitError = null,
                 actionsState = ActionsLoadState.Loading
             )
         )
         loadActionsForForm(spaceId)
+    }
+
+    fun onActionQueryChanged(query: String) {
+        updateForm { form ->
+            if (form.editingEntry != null) return@updateForm form
+            val errs = form.fieldErrors.toMutableMap().apply { remove("action") }
+            form.copy(
+                selectedActionId = null,
+                actionQueryText = query,
+                actionSuggestionsExpanded = true,
+                fieldErrors = errs,
+                submitError = null
+            )
+        }
+    }
+
+    fun onActionFieldFocusChanged(focused: Boolean) {
+        updateForm { form ->
+            if (form.editingEntry != null) return@updateForm form
+            if (focused) {
+                form.copy(actionSuggestionsExpanded = true)
+            } else {
+                form
+            }
+        }
+    }
+
+    fun onActionSuggestionsDismissed() {
+        updateForm { form ->
+            form.copy(actionSuggestionsExpanded = false)
+        }
+    }
+
+    fun onActionSuggestionSelected(action: ActionItem) {
+        updateForm { form ->
+            if (form.editingEntry != null) return@updateForm form
+            val errs = form.fieldErrors.toMutableMap().apply { remove("action") }
+            form.copy(
+                selectedActionId = action.id,
+                actionQueryText = action.name,
+                actionSuggestionsExpanded = false,
+                fieldErrors = errs,
+                submitError = null
+            )
+        }
+    }
+
+    fun onClearSelectedAction() {
+        updateForm { form ->
+            if (form.editingEntry != null) return@updateForm form
+            val errs = form.fieldErrors.toMutableMap().apply { remove("action") }
+            form.copy(
+                selectedActionId = null,
+                actionQueryText = "",
+                actionSuggestionsExpanded = true,
+                fieldErrors = errs
+            )
+        }
     }
 
     fun retryLoadActions() {
@@ -638,9 +1157,11 @@ class DuospectViewModel(
         val cached = actionsCache[spaceId]
         if (cached != null) {
             updateFormIfSpaceMatches(spaceId) { form ->
-                val defaultActionId = if (cached.size == 1) cached.first().id else form.selectedActionId
+                val validSelectedId = form.selectedActionId?.takeIf { id -> cached.any { it.id == id } }
+                val selectedAction = cached.firstOrNull { it.id == validSelectedId }
                 form.copy(
-                    selectedActionId = defaultActionId,
+                    selectedActionId = validSelectedId,
+                    actionQueryText = selectedAction?.name ?: if (validSelectedId == null && form.selectedActionId != null) "" else form.actionQueryText,
                     actionsState = ActionsLoadState.Loaded(cached)
                 )
             }
@@ -656,16 +1177,14 @@ class DuospectViewModel(
                 val result = repository.loadActions(spaceId)
                 result.fold(
                     onSuccess = { actions ->
-                        actionsCache[spaceId] = actions
+                        val sorted = actions.sortedBy { it.name.lowercase(Locale.getDefault()) }
+                        actionsCache[spaceId] = sorted
+                        publishActionsToTimelineState()
                         updateFormIfSpaceMatches(spaceId) { form ->
-                            val preselect = if (actions.size == 1 && form.selectedActionId == null) {
-                                actions.first().id
-                            } else {
-                                form.selectedActionId
-                            }
+                            val validSelectedId = form.selectedActionId?.takeIf { id -> sorted.any { it.id == id } }
                             form.copy(
-                                selectedActionId = preselect,
-                                actionsState = ActionsLoadState.Loaded(actions)
+                                selectedActionId = validSelectedId,
+                                actionsState = ActionsLoadState.Loaded(sorted)
                             )
                         }
                     },
@@ -707,9 +1226,17 @@ class DuospectViewModel(
         val current = (_sheetState.value as? EntrySheetState.Form)?.form ?: return
         if (current.isSubmitting) return
 
+        // Enforce that free text alone cannot be submitted as an Action ID
+        val effectiveActionId = if (current.editingEntry != null) {
+            current.selectedActionId
+        } else {
+            val loaded = (current.actionsState as? ActionsLoadState.Loaded)?.actions.orEmpty()
+            current.selectedActionId?.takeIf { id -> loaded.any { it.id == id } }
+        }
+
         val validation = EntryValidator.validateCreateOrEdit(
             spaceId = current.selectedSpaceId,
-            actionId = current.selectedActionId,
+            actionId = effectiveActionId,
             mode = current.mode,
             labelText = current.labelText,
             valueText = current.valueText,
@@ -840,11 +1367,933 @@ class DuospectViewModel(
         }
     }
 
+    // ---- Create-and-return & Action Manager Flows ----
+
+    fun openCreateActionFromEntryForm(prefilledName: String) {
+        val draft = (_sheetState.value as? EntrySheetState.Form)?.form ?: return
+        if (draft.isSubmitting) return
+        val trimmed = prefilledName.trim()
+        val initialSpaceId = draft.selectedSpaceId ?: _timelineState.value.spaces.firstOrNull()?.id
+        val loadedForSpace = initialSpaceId?.let { actionsCache[it] }
+        _sheetState.value = EntrySheetState.Closed
+        _actionManagerState.value = ActionManagerState.Open(
+            selectedSpaceId = initialSpaceId,
+            actionsState = if (loadedForSpace != null) {
+                ActionsLoadState.Loaded(loadedForSpace)
+            } else {
+                ActionsLoadState.Idle
+            },
+            subScreen = ActionManagerSubScreen.Form(
+                ActionFormState(
+                    editingAction = null,
+                    selectedSpaceId = initialSpaceId,
+                    nameText = trimmed,
+                    returnToEntryDraft = draft
+                )
+            )
+        )
+    }
+
+    fun openActionManager(initialSpaceId: String? = null) {
+        val spaces = _timelineState.value.spaces
+        val chosenSpaceId = initialSpaceId
+            ?.takeIf { id -> spaces.any { it.id == id } }
+            ?: spaces.firstOrNull()?.id
+
+        _actionManagerState.value = ActionManagerState.Open(
+            selectedSpaceId = chosenSpaceId,
+            searchQuery = "",
+            actionsState = if (chosenSpaceId == null) ActionsLoadState.Idle else ActionsLoadState.Loading,
+            subScreen = ActionManagerSubScreen.List
+        )
+        if (chosenSpaceId != null) {
+            loadActionsForManager(chosenSpaceId, forceReload = false)
+        }
+    }
+
+    fun closeActionManager() {
+        val current = _actionManagerState.value as? ActionManagerState.Open ?: return
+        val sub = current.subScreen
+        if (sub is ActionManagerSubScreen.Form && sub.form.isSubmitting) return
+        if (sub is ActionManagerSubScreen.Detail && sub.isDeleting) return
+
+        managerActionsLoadJob?.cancel()
+        val returnDraft = (sub as? ActionManagerSubScreen.Form)?.form?.returnToEntryDraft
+        _actionManagerState.value = ActionManagerState.Closed
+        if (returnDraft != null) {
+            _sheetState.value = EntrySheetState.Form(returnDraft)
+        }
+    }
+
+    fun selectActionManagerSpace(spaceId: String) {
+        val current = _actionManagerState.value as? ActionManagerState.Open ?: return
+        if (current.selectedSpaceId == spaceId) return
+        _actionManagerState.value = current.copy(
+            selectedSpaceId = spaceId,
+            searchQuery = "",
+            subScreen = ActionManagerSubScreen.List
+        )
+        loadActionsForManager(spaceId, forceReload = false)
+    }
+
+    fun retryActionManagerLoad() {
+        val current = _actionManagerState.value as? ActionManagerState.Open ?: return
+        val spaceId = current.selectedSpaceId ?: return
+        actionsCache.remove(spaceId)
+        loadActionsForManager(spaceId, forceReload = true)
+    }
+
+    fun updateActionManagerSearch(query: String) {
+        val current = _actionManagerState.value as? ActionManagerState.Open ?: return
+        _actionManagerState.value = current.copy(searchQuery = query)
+    }
+
+    fun openActionDetail(action: ActionItem) {
+        val current = _actionManagerState.value as? ActionManagerState.Open ?: return
+        _actionManagerState.value = current.copy(
+            subScreen = ActionManagerSubScreen.Detail(action = action)
+        )
+    }
+
+    fun backToActionManagerList() {
+        val current = _actionManagerState.value as? ActionManagerState.Open ?: return
+        val sub = current.subScreen
+        if (sub is ActionManagerSubScreen.Form && sub.form.isSubmitting) return
+        if (sub is ActionManagerSubScreen.Detail && sub.isDeleting) return
+
+        val returnDraft = (sub as? ActionManagerSubScreen.Form)?.form?.returnToEntryDraft
+        if (returnDraft != null) {
+            _actionManagerState.value = ActionManagerState.Closed
+            _sheetState.value = EntrySheetState.Form(returnDraft)
+            return
+        }
+
+        _actionManagerState.value = current.copy(subScreen = ActionManagerSubScreen.List)
+    }
+
+    fun openActionCreateForm(spaceId: String? = null) {
+        val current = _actionManagerState.value as? ActionManagerState.Open ?: return
+        val targetSpaceId = spaceId
+            ?: current.selectedSpaceId
+            ?: _timelineState.value.spaces.firstOrNull()?.id
+        _actionManagerState.value = current.copy(
+            subScreen = ActionManagerSubScreen.Form(
+                ActionFormState(
+                    editingAction = null,
+                    selectedSpaceId = targetSpaceId
+                )
+            )
+        )
+    }
+
+    fun openActionEditForm(action: ActionItem) {
+        val current = _actionManagerState.value as? ActionManagerState.Open ?: return
+        val extractedHex = ActionColorHelper.extractColorHex(action.metadata).orEmpty()
+        val additionalMeta = ActionColorHelper.stripColorKey(action.metadata)
+        val additionalMetaText = if (additionalMeta.isEmpty()) "" else additionalMeta.toString()
+        val hasAdvancedContent = action.action_md.isNotBlank() || additionalMeta.isNotEmpty()
+
+        _actionManagerState.value = current.copy(
+            subScreen = ActionManagerSubScreen.Form(
+                ActionFormState(
+                    editingAction = action,
+                    selectedSpaceId = action.space_id,
+                    nameText = action.name,
+                    unitText = action.unit.orEmpty(),
+                    colorHexInput = extractedHex,
+                    colorTouched = false,
+                    actionMdText = action.action_md,
+                    additionalMetadataText = additionalMetaText,
+                    advancedExpanded = hasAdvancedContent
+                )
+            )
+        )
+    }
+
+    fun updateActionForm(transform: (ActionFormState) -> ActionFormState) {
+        val current = _actionManagerState.value as? ActionManagerState.Open ?: return
+        val sub = current.subScreen as? ActionManagerSubScreen.Form ?: return
+        if (sub.form.isSubmitting) return
+        _actionManagerState.value = current.copy(
+            subScreen = ActionManagerSubScreen.Form(transform(sub.form))
+        )
+    }
+
+    fun submitActionForm() {
+        val current = _actionManagerState.value as? ActionManagerState.Open ?: return
+        val sub = current.subScreen as? ActionManagerSubScreen.Form ?: return
+        val form = sub.form
+        if (form.isSubmitting) return
+
+        val existing = form.editingAction
+        val validation = ActionValidator.validateActionForm(
+            spaceId = existing?.space_id ?: form.selectedSpaceId,
+            nameText = form.nameText,
+            unitText = form.unitText,
+            colorHexInput = form.colorHexInput,
+            colorTouched = form.colorTouched,
+            existingRawColorElement = existing?.metadata?.get("color"),
+            actionMdText = form.actionMdText,
+            additionalMetadataText = form.additionalMetadataText
+        )
+
+        when (validation) {
+            is ValidationResult.Invalid -> {
+                val expandAdv = form.advancedExpanded ||
+                    validation.errors.containsKey("action_md") ||
+                    validation.errors.containsKey("metadata")
+                _actionManagerState.value = current.copy(
+                    subScreen = ActionManagerSubScreen.Form(
+                        form.copy(
+                            fieldErrors = validation.errors,
+                            advancedExpanded = expandAdv,
+                            submitError = null
+                        )
+                    )
+                )
+                return
+            }
+
+            is ValidationResult.Valid -> {
+                val input = validation.value
+                _actionManagerState.value = current.copy(
+                    subScreen = ActionManagerSubScreen.Form(
+                        form.copy(
+                            fieldErrors = emptyMap(),
+                            submitError = null,
+                            isSubmitting = true
+                        )
+                    )
+                )
+
+                viewModelScope.launch {
+                    try {
+                        val outcome = if (existing == null) {
+                            repository.createAction(ActionValidator.buildCreatePayload(input))
+                        } else {
+                            repository.updateAction(ActionValidator.buildUpdatePayload(existing, input))
+                        }
+
+                        when (outcome) {
+                            is WriteOutcome.Success -> {
+                                val saved = outcome.value
+                                val oldList = actionsCache[saved.space_id].orEmpty()
+                                val updatedList = if (existing == null) {
+                                    (oldList.filterNot { it.id == saved.id } + saved)
+                                        .sortedBy { it.name.lowercase(Locale.getDefault()) }
+                                } else {
+                                    oldList.map { if (it.id == saved.id) saved else it }
+                                        .sortedBy { it.name.lowercase(Locale.getDefault()) }
+                                }
+                                actionsCache[saved.space_id] = updatedList
+                                publishActionsToTimelineState()
+
+                                val returnDraft = form.returnToEntryDraft
+                                if (existing == null && returnDraft != null) {
+                                    _actionManagerState.value = ActionManagerState.Closed
+                                    val errs = returnDraft.fieldErrors.toMutableMap().apply {
+                                        remove("space")
+                                        remove("action")
+                                    }
+                                    _sheetState.value = EntrySheetState.Form(
+                                        returnDraft.copy(
+                                            selectedSpaceId = saved.space_id,
+                                            selectedActionId = saved.id,
+                                            actionQueryText = saved.name,
+                                            actionSuggestionsExpanded = false,
+                                            actionsState = ActionsLoadState.Loaded(updatedList),
+                                            fieldErrors = errs,
+                                            submitError = null
+                                        )
+                                    )
+                                } else {
+                                    val latestMgr = (_actionManagerState.value as? ActionManagerState.Open) ?: current
+                                    _actionManagerState.value = latestMgr.copy(
+                                        selectedSpaceId = saved.space_id,
+                                        actionsState = ActionsLoadState.Loaded(updatedList),
+                                        subScreen = ActionManagerSubScreen.Detail(action = saved)
+                                    )
+                                }
+                            }
+
+                            is WriteOutcome.UncertainTimeout -> {
+                                val latestMgr = (_actionManagerState.value as? ActionManagerState.Open) ?: current
+                                _actionManagerState.value = latestMgr.copy(
+                                    subScreen = ActionManagerSubScreen.Form(
+                                        form.copy(
+                                            isSubmitting = false,
+                                            submitError = outcome.message
+                                        )
+                                    )
+                                )
+                            }
+
+                            is WriteOutcome.Error -> {
+                                val latestMgr = (_actionManagerState.value as? ActionManagerState.Open) ?: current
+                                val inlineErrors = classifyActionServerErrors(outcome.message, existing != null)
+                                _actionManagerState.value = latestMgr.copy(
+                                    subScreen = ActionManagerSubScreen.Form(
+                                        form.copy(
+                                            isSubmitting = false,
+                                            fieldErrors = inlineErrors,
+                                            submitError = outcome.message
+                                        )
+                                    )
+                                )
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: AuthExpiredException) {
+                        handleSessionExpired(e.message)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun classifyActionServerErrors(message: String, isEdit: Boolean): Map<String, String> {
+        val lower = message.lowercase(Locale.US)
+        val map = linkedMapOf<String, String>()
+        if (isEdit && lower.contains("unit") && (lower.contains("entries") || lower.contains("modify") || lower.contains("already"))) {
+            map["unit"] = "Unit cannot be changed because entries already exist for this action. Revert the unit to save your other edits."
+        }
+        if (lower.contains("duplicate") || lower.contains("unique") || lower.contains("already exists")) {
+            map["name"] = "An action with this name already exists in this space."
+        }
+        return map
+    }
+
+    fun deleteActionConfirmed(actionId: String) {
+        val current = _actionManagerState.value as? ActionManagerState.Open ?: return
+        val detail = current.subScreen as? ActionManagerSubScreen.Detail ?: return
+        if (detail.action.id != actionId || detail.isDeleting) return
+
+        _actionManagerState.value = current.copy(
+            subScreen = detail.copy(isDeleting = true, deleteError = null)
+        )
+
+        viewModelScope.launch {
+            try {
+                when (val outcome = repository.deleteAction(actionId)) {
+                    is WriteOutcome.Success -> {
+                        val spaceId = detail.action.space_id
+                        val remaining = actionsCache[spaceId].orEmpty().filterNot { it.id == actionId }
+                        actionsCache[spaceId] = remaining
+                        publishActionsToTimelineState()
+
+                        val latestMgr = (_actionManagerState.value as? ActionManagerState.Open) ?: current
+                        _actionManagerState.value = latestMgr.copy(
+                            actionsState = if (latestMgr.selectedSpaceId == spaceId) {
+                                ActionsLoadState.Loaded(remaining)
+                            } else {
+                                latestMgr.actionsState
+                            },
+                            subScreen = ActionManagerSubScreen.List
+                        )
+                        _timelineState.update {
+                            it.copy(noticeMessage = "Deleted action \"${detail.action.name}\".")
+                        }
+                    }
+
+                    is WriteOutcome.UncertainTimeout -> {
+                        val latestMgr = (_actionManagerState.value as? ActionManagerState.Open) ?: current
+                        _actionManagerState.value = latestMgr.copy(
+                            subScreen = detail.copy(
+                                isDeleting = false,
+                                deleteError = outcome.message
+                            )
+                        )
+                    }
+
+                    is WriteOutcome.Error -> {
+                        val latestMgr = (_actionManagerState.value as? ActionManagerState.Open) ?: current
+                        _actionManagerState.value = latestMgr.copy(
+                            subScreen = detail.copy(
+                                isDeleting = false,
+                                deleteError = outcome.message
+                            )
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AuthExpiredException) {
+                handleSessionExpired(e.message)
+            }
+        }
+    }
+
+    private fun loadActionsForManager(spaceId: String, forceReload: Boolean) {
+        managerActionsLoadJob?.cancel()
+        val cached = if (!forceReload) actionsCache[spaceId] else null
+        if (cached != null) {
+            val current = _actionManagerState.value as? ActionManagerState.Open ?: return
+            if (current.selectedSpaceId == spaceId) {
+                _actionManagerState.value = current.copy(actionsState = ActionsLoadState.Loaded(cached))
+            }
+            return
+        }
+
+        val current = _actionManagerState.value as? ActionManagerState.Open ?: return
+        if (current.selectedSpaceId == spaceId) {
+            _actionManagerState.value = current.copy(actionsState = ActionsLoadState.Loading)
+        }
+
+        managerActionsLoadJob = viewModelScope.launch {
+            try {
+                val result = repository.loadActions(spaceId)
+                val latest = _actionManagerState.value as? ActionManagerState.Open ?: return@launch
+                if (latest.selectedSpaceId != spaceId) return@launch
+
+                result.fold(
+                    onSuccess = { list ->
+                        val sorted = list.sortedBy { it.name.lowercase(Locale.getDefault()) }
+                        actionsCache[spaceId] = sorted
+                        publishActionsToTimelineState()
+                        _actionManagerState.value = latest.copy(
+                            actionsState = ActionsLoadState.Loaded(sorted)
+                        )
+                    },
+                    onFailure = { err ->
+                        _actionManagerState.value = latest.copy(
+                            actionsState = ActionsLoadState.Error(
+                                err.message ?: "Failed to load actions for this space."
+                            )
+                        )
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AuthExpiredException) {
+                handleSessionExpired(e.message)
+            }
+        }
+    }
+
+    // ---- Space Manager Flows ----
+
+    fun openSpaceManager(initialDialog: SpaceDialogState = SpaceDialogState.None) {
+        _spaceManagerState.value = SpaceManagerState.Open(
+            isLoadingSpaces = true,
+            loadError = null,
+            subScreen = SpaceManagerSubScreen.List,
+            dialog = initialDialog
+        )
+        refreshSpacesInManager()
+    }
+
+    fun closeSpaceManager() {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        val sub = current.subScreen
+        if (sub is SpaceManagerSubScreen.Edit && sub.isSubmitting) return
+        if (sub is SpaceManagerSubScreen.Detail && sub.isLeaving) return
+        val dlg = current.dialog
+        if (dlg is SpaceDialogState.Create && dlg.isSubmitting) return
+        if (dlg is SpaceDialogState.Join && dlg.isSubmitting) return
+
+        spaceDetailLoadJob?.cancel()
+        _spaceManagerState.value = SpaceManagerState.Closed
+    }
+
+    fun refreshSpacesInManager() {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        _spaceManagerState.value = current.copy(isLoadingSpaces = true, loadError = null)
+        viewModelScope.launch {
+            try {
+                val result = repository.listSpaces()
+                result.fold(
+                    onSuccess = { spaces ->
+                        val spaceColors = SpaceColorHelper.buildColorMap(spaces)
+                        _timelineState.update { st ->
+                            val dayLoaded = isDayFullyLoaded(st.activeDate, st.zoneId)
+                            st.copy(
+                                spaces = spaces,
+                                spaceColorsById = spaceColors,
+                                dailySummary = computeDailySummaryMemoized(
+                                    date = st.activeDate,
+                                    zoneId = st.zoneId,
+                                    records = st.records,
+                                    spaceModes = st.spaceModes,
+                                    spaceColorsById = spaceColors,
+                                    isLoading = st.isLoading || !dayLoaded,
+                                    hasError = st.errorMessage != null
+                                ),
+                                hasNoSpaces = spaces.isEmpty()
+                            )
+                        }
+                        val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
+                        _spaceManagerState.value = latest.copy(
+                            isLoadingSpaces = false,
+                            loadError = null
+                        )
+                    },
+                    onFailure = { err ->
+                        val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
+                        _spaceManagerState.value = latest.copy(
+                            isLoadingSpaces = false,
+                            loadError = err.message ?: "Unable to load spaces."
+                        )
+                    }
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AuthExpiredException) {
+                handleSessionExpired(e.message)
+            }
+        }
+    }
+
+    fun openSpaceDetail(space: Space) {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        _spaceManagerState.value = current.copy(
+            subScreen = SpaceManagerSubScreen.Detail(
+                space = space,
+                isLoadingDetail = true,
+                membersState = SpaceMembersLoadState.Loading
+            )
+        )
+        loadSpaceDetailAndMembers(space.id)
+    }
+
+    fun retrySpaceDetailLoad() {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        val detail = current.subScreen as? SpaceManagerSubScreen.Detail ?: return
+        _spaceManagerState.value = current.copy(
+            subScreen = detail.copy(
+                isLoadingDetail = true,
+                detailError = null,
+                membersState = SpaceMembersLoadState.Loading
+            )
+        )
+        loadSpaceDetailAndMembers(detail.space.id)
+    }
+
+    private fun loadSpaceDetailAndMembers(spaceId: String) {
+        spaceDetailLoadJob?.cancel()
+        spaceDetailLoadJob = viewModelScope.launch {
+            try {
+                coroutineScope {
+                    val spaceDeferred = async { repository.getSpace(spaceId) }
+                    val membersDeferred = async { repository.listMembers(spaceId) }
+                    val spaceRes = spaceDeferred.await()
+                    val membersRes = membersDeferred.await()
+
+                    val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@coroutineScope
+                    val detail = latest.subScreen as? SpaceManagerSubScreen.Detail ?: return@coroutineScope
+                    if (detail.space.id != spaceId) return@coroutineScope
+
+                    val updatedSpace = spaceRes.getOrNull() ?: detail.space
+                    val detailErr = spaceRes.exceptionOrNull()?.message
+                    val membersState = membersRes.fold(
+                        onSuccess = { SpaceMembersLoadState.Loaded(it) },
+                        onFailure = { SpaceMembersLoadState.Error(it.message ?: "Failed to load members.") }
+                    )
+
+                    if (spaceRes.isSuccess) {
+                        _timelineState.update { st ->
+                            val updatedSpaces = st.spaces.map { if (it.id == updatedSpace.id) updatedSpace else it }
+                            val updatedSpaceColors = SpaceColorHelper.buildColorMap(updatedSpaces)
+                            val dayLoaded = isDayFullyLoaded(st.activeDate, st.zoneId)
+                            st.copy(
+                                spaces = updatedSpaces,
+                                spaceColorsById = updatedSpaceColors,
+                                dailySummary = computeDailySummaryMemoized(
+                                    date = st.activeDate,
+                                    zoneId = st.zoneId,
+                                    records = st.records,
+                                    spaceModes = st.spaceModes,
+                                    spaceColorsById = updatedSpaceColors,
+                                    isLoading = st.isLoading || !dayLoaded,
+                                    hasError = st.errorMessage != null
+                                )
+                            )
+                        }
+                    }
+
+                    _spaceManagerState.value = latest.copy(
+                        subScreen = detail.copy(
+                            space = updatedSpace,
+                            isLoadingDetail = false,
+                            detailError = detailErr,
+                            membersState = membersState
+                        )
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AuthExpiredException) {
+                handleSessionExpired(e.message)
+            }
+        }
+    }
+
+    fun backToSpaceList() {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        val sub = current.subScreen
+        if (sub is SpaceManagerSubScreen.Edit && sub.isSubmitting) return
+        if (sub is SpaceManagerSubScreen.Detail && sub.isLeaving) return
+        spaceDetailLoadJob?.cancel()
+        _spaceManagerState.value = current.copy(subScreen = SpaceManagerSubScreen.List)
+    }
+
+    fun openCreateSpaceDialog() {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        _spaceManagerState.value = current.copy(dialog = SpaceDialogState.Create())
+    }
+
+    fun openJoinSpaceDialog() {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        _spaceManagerState.value = current.copy(dialog = SpaceDialogState.Join())
+    }
+
+    fun dismissSpaceDialog() {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        val dlg = current.dialog
+        if (dlg is SpaceDialogState.Create && dlg.isSubmitting) return
+        if (dlg is SpaceDialogState.Join && dlg.isSubmitting) return
+        _spaceManagerState.value = current.copy(dialog = SpaceDialogState.None)
+    }
+
+    fun updateCreateSpaceName(name: String) {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        val dlg = current.dialog as? SpaceDialogState.Create ?: return
+        if (dlg.isSubmitting) return
+        _spaceManagerState.value = current.copy(dialog = dlg.copy(nameText = name, error = null))
+    }
+
+    fun submitCreateSpace() {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        val dlg = current.dialog as? SpaceDialogState.Create ?: return
+        if (dlg.isSubmitting) return
+
+        val nameErr = SpaceValidator.validateName(dlg.nameText)
+        if (nameErr != null) {
+            _spaceManagerState.value = current.copy(dialog = dlg.copy(error = nameErr))
+            return
+        }
+
+        _spaceManagerState.value = current.copy(dialog = dlg.copy(isSubmitting = true, error = null))
+        viewModelScope.launch {
+            try {
+                when (val outcome = repository.createSpace(dlg.nameText)) {
+                    is WriteOutcome.Success -> {
+                        val created = outcome.value
+                        val refreshedSpaces = repository.listSpaces().getOrElse {
+                            (_timelineState.value.spaces + created).distinctBy { it.id }
+                        }
+                        _timelineState.update {
+                            it.copy(
+                                spaces = refreshedSpaces,
+                                hasNoSpaces = refreshedSpaces.isEmpty(),
+                                noticeMessage = "Created space \"${created.name}\"."
+                            )
+                        }
+                        refreshTimeline(refreshSpaces = true)
+                        val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
+                        _spaceManagerState.value = latest.copy(
+                            dialog = SpaceDialogState.None,
+                            subScreen = SpaceManagerSubScreen.Detail(
+                                space = created,
+                                isLoadingDetail = true,
+                                membersState = SpaceMembersLoadState.Loading
+                            )
+                        )
+                        loadSpaceDetailAndMembers(created.id)
+                    }
+
+                    is WriteOutcome.UncertainTimeout -> {
+                        val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
+                        _spaceManagerState.value = latest.copy(
+                            dialog = dlg.copy(isSubmitting = false, error = outcome.message)
+                        )
+                    }
+
+                    is WriteOutcome.Error -> {
+                        val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
+                        _spaceManagerState.value = latest.copy(
+                            dialog = dlg.copy(isSubmitting = false, error = outcome.message)
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AuthExpiredException) {
+                handleSessionExpired(e.message)
+            }
+        }
+    }
+
+    fun updateJoinInviteCode(code: String) {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        val dlg = current.dialog as? SpaceDialogState.Join ?: return
+        if (dlg.isSubmitting) return
+        _spaceManagerState.value = current.copy(dialog = dlg.copy(inviteCodeText = code, error = null))
+    }
+
+    fun submitJoinSpace() {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        val dlg = current.dialog as? SpaceDialogState.Join ?: return
+        if (dlg.isSubmitting) return
+
+        val codeErr = SpaceValidator.validateInviteCode(dlg.inviteCodeText)
+        if (codeErr != null) {
+            _spaceManagerState.value = current.copy(dialog = dlg.copy(error = codeErr))
+            return
+        }
+
+        _spaceManagerState.value = current.copy(dialog = dlg.copy(isSubmitting = true, error = null))
+        viewModelScope.launch {
+            try {
+                when (val outcome = repository.joinSpace(dlg.inviteCodeText)) {
+                    is WriteOutcome.Success -> {
+                        val joined = outcome.value
+                        val refreshedSpaces = repository.listSpaces().getOrElse {
+                            (_timelineState.value.spaces + joined).distinctBy { it.id }
+                        }
+                        _timelineState.update {
+                            it.copy(
+                                spaces = refreshedSpaces,
+                                hasNoSpaces = refreshedSpaces.isEmpty(),
+                                noticeMessage = "Joined space \"${joined.name}\"."
+                            )
+                        }
+                        refreshTimeline(refreshSpaces = true)
+                        val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
+                        _spaceManagerState.value = latest.copy(
+                            dialog = SpaceDialogState.None,
+                            subScreen = SpaceManagerSubScreen.Detail(
+                                space = joined,
+                                isLoadingDetail = true,
+                                membersState = SpaceMembersLoadState.Loading
+                            )
+                        )
+                        loadSpaceDetailAndMembers(joined.id)
+                    }
+
+                    is WriteOutcome.UncertainTimeout -> {
+                        val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
+                        _spaceManagerState.value = latest.copy(
+                            dialog = dlg.copy(isSubmitting = false, error = outcome.message)
+                        )
+                    }
+
+                    is WriteOutcome.Error -> {
+                        val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
+                        _spaceManagerState.value = latest.copy(
+                            dialog = dlg.copy(isSubmitting = false, error = outcome.message)
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AuthExpiredException) {
+                handleSessionExpired(e.message)
+            }
+        }
+    }
+
+    fun openEditSpaceForm(space: Space) {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        val palette = SpaceColorHelper.extractPalette(space.metadata)
+        _spaceManagerState.value = current.copy(
+            subScreen = SpaceManagerSubScreen.Edit(
+                space = space,
+                nameText = space.name,
+                spaceMdText = space.space_md,
+                primaryColorHex = palette.primaryHex.orEmpty(),
+                prospectColorHex = palette.prospectHex.orEmpty(),
+                retrospectColorHex = palette.retrospectHex.orEmpty(),
+                initialPrimaryHex = palette.primaryHex,
+                initialProspectHex = palette.prospectHex,
+                initialRetrospectHex = palette.retrospectHex
+            )
+        )
+    }
+
+    fun updateEditSpaceForm(transform: (SpaceManagerSubScreen.Edit) -> SpaceManagerSubScreen.Edit) {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        val edit = current.subScreen as? SpaceManagerSubScreen.Edit ?: return
+        if (edit.isSubmitting) return
+        _spaceManagerState.value = current.copy(subScreen = transform(edit))
+    }
+
+    fun cancelEditSpace() {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        val edit = current.subScreen as? SpaceManagerSubScreen.Edit ?: return
+        if (edit.isSubmitting) return
+        openSpaceDetail(edit.space)
+    }
+
+    fun submitEditSpace() {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        val edit = current.subScreen as? SpaceManagerSubScreen.Edit ?: return
+        if (edit.isSubmitting) return
+
+        val errors = linkedMapOf<String, String>()
+        SpaceValidator.validateName(edit.nameText)?.let { errors["name"] = it }
+        SpaceValidator.validateSpaceMd(edit.spaceMdText)?.let { errors["space_md"] = it }
+
+        fun validateSlot(raw: String, key: String): String? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            val normalized = ActionColorHelper.normalizeHexInput(trimmed)
+            if (normalized == null) {
+                errors[key] = "Enter a 6-digit hex color like #64A8FF."
+            }
+            return normalized
+        }
+
+        val primaryNorm = validateSlot(edit.primaryColorHex, "primary_color")
+        val prospectNorm = validateSlot(edit.prospectColorHex, "prospect_color")
+        val retrospectNorm = validateSlot(edit.retrospectColorHex, "retrospect_color")
+
+        if (errors.isNotEmpty()) {
+            _spaceManagerState.value = current.copy(
+                subScreen = edit.copy(fieldErrors = errors, submitError = null)
+            )
+            return
+        }
+
+        val colorChanges = linkedMapOf<SpaceColorSlot, String?>()
+        if (primaryNorm != edit.initialPrimaryHex) colorChanges[SpaceColorSlot.PRIMARY] = primaryNorm
+        if (prospectNorm != edit.initialProspectHex) colorChanges[SpaceColorSlot.PROSPECT] = prospectNorm
+        if (retrospectNorm != edit.initialRetrospectHex) colorChanges[SpaceColorSlot.RETROSPECT] = retrospectNorm
+
+        _spaceManagerState.value = current.copy(
+            subScreen = edit.copy(fieldErrors = emptyMap(), submitError = null, isSubmitting = true)
+        )
+
+        viewModelScope.launch {
+            try {
+                when (
+                    val outcome = repository.updateSpace(
+                        spaceId = edit.space.id,
+                        name = edit.nameText.trim(),
+                        spaceMd = edit.spaceMdText,
+                        colorChanges = colorChanges
+                    )
+                ) {
+                    is WriteOutcome.Success -> {
+                        val updated = outcome.value
+                        val vp = _viewportState.value
+                        val updatedSnap = repository.currentSnapshot(vp.topTimeMs, vp.visibleEndTimeMs())
+                        if (updatedSnap != null) {
+                            applySnapshot(updatedSnap, forceRefreshActions = false)
+                        } else {
+                            _timelineState.update { st ->
+                                val updatedSpaces = st.spaces.map { if (it.id == updated.id) updated else it }
+                                val updatedColors = SpaceColorHelper.buildColorMap(updatedSpaces)
+                                val dayLoaded = isDayFullyLoaded(st.activeDate, st.zoneId)
+                                st.copy(
+                                    spaces = updatedSpaces,
+                                    spaceColorsById = updatedColors,
+                                    dailySummary = computeDailySummaryMemoized(
+                                        date = st.activeDate,
+                                        zoneId = st.zoneId,
+                                        records = st.records,
+                                        spaceModes = st.spaceModes,
+                                        spaceColorsById = updatedColors,
+                                        isLoading = st.isLoading || !dayLoaded,
+                                        hasError = st.errorMessage != null
+                                    )
+                                )
+                            }
+                        }
+
+                        val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
+                        _spaceManagerState.value = latest.copy(
+                            subScreen = SpaceManagerSubScreen.Detail(
+                                space = updated,
+                                isLoadingDetail = true,
+                                membersState = SpaceMembersLoadState.Loading
+                            )
+                        )
+                        loadSpaceDetailAndMembers(updated.id)
+                    }
+
+                    is WriteOutcome.UncertainTimeout -> {
+                        val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
+                        _spaceManagerState.value = latest.copy(
+                            subScreen = edit.copy(isSubmitting = false, submitError = outcome.message)
+                        )
+                    }
+
+                    is WriteOutcome.Error -> {
+                        val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
+                        _spaceManagerState.value = latest.copy(
+                            subScreen = edit.copy(isSubmitting = false, submitError = outcome.message)
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AuthExpiredException) {
+                handleSessionExpired(e.message)
+            }
+        }
+    }
+
+    fun leaveSpaceConfirmed(spaceId: String) {
+        val current = _spaceManagerState.value as? SpaceManagerState.Open ?: return
+        val detail = current.subScreen as? SpaceManagerSubScreen.Detail ?: return
+        if (detail.space.id != spaceId || detail.isLeaving) return
+
+        _spaceManagerState.value = current.copy(
+            subScreen = detail.copy(isLeaving = true, leaveError = null)
+        )
+
+        viewModelScope.launch {
+            try {
+                when (val outcome = repository.leaveSpace(spaceId)) {
+                    is WriteOutcome.Success -> {
+                        actionsCache.remove(spaceId)
+                        publishActionsToTimelineState()
+                        val remainingSpaces = repository.listSpaces().getOrElse {
+                            _timelineState.value.spaces.filterNot { it.id == spaceId }
+                        }
+                        _timelineState.update {
+                            it.copy(
+                                spaces = remainingSpaces,
+                                hasNoSpaces = remainingSpaces.isEmpty(),
+                                noticeMessage = "Left \"${detail.space.name}\"."
+                            )
+                        }
+                        refreshTimeline(refreshSpaces = true)
+                        val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
+                        _spaceManagerState.value = latest.copy(subScreen = SpaceManagerSubScreen.List)
+                    }
+
+                    is WriteOutcome.UncertainTimeout -> {
+                        val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
+                        _spaceManagerState.value = latest.copy(
+                            subScreen = detail.copy(isLeaving = false, leaveError = outcome.message)
+                        )
+                    }
+
+                    is WriteOutcome.Error -> {
+                        val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
+                        _spaceManagerState.value = latest.copy(
+                            subScreen = detail.copy(isLeaving = false, leaveError = outcome.message)
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AuthExpiredException) {
+                handleSessionExpired(e.message)
+            }
+        }
+    }
+
     private fun handleSessionExpired(message: String?) {
         windowLoadJob?.cancel()
         prefetchJob?.cancel()
         debounceLoadJob?.cancel()
         actionsLoadJob?.cancel()
+        batchActionsJob?.cancel()
+        managerActionsLoadJob?.cancel()
+        spaceDetailLoadJob?.cancel()
         oauthManager.signOut()
         viewModelScope.launch { clearTimelineMemory() }
         _authState.value = AuthUiState.SignedOut
@@ -856,7 +2305,19 @@ class DuospectViewModel(
         repository.clearTimelineCache()
         lastLoadedStartChunk = null
         lastLoadedEndChunk = null
+        activeLoadChunkRange = null
+        lastDisplayBuildRecordsRef = null
+        lastDisplayBuildModes = null
+        lastBuiltDisplayItems = emptyList()
+        lastSummaryDate = null
+        lastSummaryZoneId = null
+        lastSummaryRecordsRef = null
+        lastSummaryIncludedSpaces = null
+        lastSummaryColors = null
+        lastComputedSummary = null
         _sheetState.value = EntrySheetState.Closed
+        _actionManagerState.value = ActionManagerState.Closed
+        _spaceManagerState.value = SpaceManagerState.Closed
         _timelineState.value = TimelineUiState(zoneId = zoneProvider())
     }
 

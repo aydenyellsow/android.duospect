@@ -12,9 +12,22 @@
     <string name="sign_out">Sign out</string>
     <string name="retry">Retry</string>
     <string name="no_spaces_title">No spaces yet</string>
-    <string name="no_spaces_body">This account does not belong to any Duospect spaces yet. Create or join a space on duospect.pages.dev, then refresh.</string>
+    <string name="no_spaces_body">Create a space or join one with an 8-character invite code to start logging entries.</string>
+    <string name="create_or_join_space">Create or join space</string>
+    <string name="manage_actions">Manage actions</string>
+    <string name="manage_spaces">Manage spaces</string>
     <string name="no_entries_title">No entries nearby</string>
     <string name="no_entries_body">Drag to browse other times or tap New entry to add one.</string>
     <string name="mode_prospect">Prospect</string>
     <string name="mode_retrospect">Retrospect</string>
+    <string name="profile">Profile</string>
+    <string name="spaces">Spaces</string>
+    <string name="back_to_now">Back to now</string>
+    <string name="all_spaces_hidden_title">All Spaces are hidden</string>
+    <string name="all_spaces_hidden_body">Choose Off, Block, or On for any Space to show entries or blocks on the timeline.</string>
+    <string name="choose_spaces">Choose spaces</string>
+    <string name="select_date">Select date</string>
+    <string name="metadata">Metadata</string>
+    <string name="copy">Copy</string>
+    <string name="copied">Copied</string>
 </resources>

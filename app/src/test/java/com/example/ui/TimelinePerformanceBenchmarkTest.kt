@@ -23,8 +23,11 @@ import com.example.data.model.ActionItem
 import com.example.data.model.DeleteEntryResponse
 import com.example.data.model.EntryItem
 import com.example.data.model.EntryMode
+import com.example.data.model.OperationSuccessResponse
 import com.example.data.model.Profile
 import com.example.data.model.Space
+import com.example.data.model.SpaceMember
+import org.junit.Assert.assertEquals
 import com.example.data.repo.DuospectRepository
 import com.example.ui.screens.TimelineScreen
 import com.example.ui.theme.DuospectTheme
@@ -59,14 +62,36 @@ private class BenchDuospectApi(
 ) : DuospectApi {
     val entriesRequests = AtomicInteger(0)
     val spacesRequests = AtomicInteger(0)
+    val actionsRequests = AtomicInteger(0)
 
     override suspend fun getProfile() = Profile(id = "u1", display_name = "Alex")
     override suspend fun listSpaces(): List<Space> {
         spacesRequests.incrementAndGet()
         return listOf(Space(id = "s1", name = "Personal"), Space(id = "s2", name = "Work"))
     }
-    override suspend fun listActions(spaceId: String) =
-        listOf(ActionItem(id = "a1", space_id = spaceId, name = "Focus", unit = "min"))
+    override suspend fun getSpace(spaceId: String) = Space(id = spaceId, name = if (spaceId == "s1") "Personal" else "Work")
+    override suspend fun createSpace(name: String) = Space(id = "s-new", name = name, invite_code = "ABCD1234")
+    override suspend fun updateSpace(payload: JsonObject) = Space(id = "s1", name = "Space", space_md = "")
+    override suspend fun joinSpace(inviteCode: String) = Space(id = "s-joined", name = "Joined")
+    override suspend fun leaveSpace(spaceId: String) = OperationSuccessResponse(success = true)
+    override suspend fun listMembers(spaceId: String) = listOf(SpaceMember(user_id = "u1", display_name = "Alex"))
+    override suspend fun listActions(spaceId: String): List<ActionItem> {
+        actionsRequests.incrementAndGet()
+        return listOf(
+            ActionItem(
+                id = "a1",
+                space_id = spaceId,
+                name = "Focus",
+                unit = "min",
+                metadata = kotlinx.serialization.json.buildJsonObject {
+                    put("color", kotlinx.serialization.json.JsonPrimitive("#64A8FF"))
+                }
+            )
+        )
+    }
+    override suspend fun createAction(payload: JsonObject) = ActionItem(id = "a-new", space_id = "s1", name = "Focus")
+    override suspend fun updateAction(payload: JsonObject) = ActionItem(id = "a1", space_id = "s1", name = "Focus")
+    override suspend fun deleteAction(actionId: String) = OperationSuccessResponse(success = true)
 
     override suspend fun listEntriesPage(
         spaceId: String,
@@ -249,7 +274,11 @@ class TimelinePerformanceBenchmarkTest {
         return frameTimes to layoutPasses
     }
 
-    private fun runBenchmark(fixtureName: String, entries: List<EntryItem>) {
+    private fun runBenchmark(
+        fixtureName: String,
+        entries: List<EntryItem>,
+        initialSpaceModes: Map<String, com.example.domain.SpaceDisplayMode> = emptyMap()
+    ) {
         val api = BenchDuospectApi(entries)
         val store = BenchSessionStore(
             OAuthSession(
@@ -292,13 +321,17 @@ class TimelinePerformanceBenchmarkTest {
                         nowMillisProvider = { nowMs },
                         onViewportMeasured = vm::onViewportMeasured,
                         onViewportGestureUpdate = vm::onViewportGestureUpdate,
-                        onJumpToNow = vm::jumpToNow,
+                        onActiveDateChanged = vm::onActiveDateChanged,
+                        onJumpToDate = vm::jumpToDate,
+                        onJumpToNow = vm::requestSmoothReturnToNow,
                         onZoomByFactor = vm::zoomByFactor,
                         onScrollByViewportFraction = vm::scrollByViewportFraction,
                         onRefresh = { vm.refreshTimeline(true) },
                         onNewEntryClick = vm::openNewEntrySheet,
                         onEntryClick = vm::openEntryDetail,
+                        onSpaceBlockClick = vm::openSpaceBlockDetail,
                         onAmbiguousCandidatesClick = vm::openCandidatePicker,
+                        onSetSpaceDisplayMode = vm::setSpaceDisplayMode,
                         onSignOut = vm::signOut,
                         onDismissNotice = vm::dismissNotice
                     )
@@ -308,6 +341,9 @@ class TimelinePerformanceBenchmarkTest {
 
         composeRule.waitUntil(timeoutMillis = 5000) {
             !vm.timelineState.value.isLoading && vm.timelineState.value.records.isNotEmpty()
+        }
+        initialSpaceModes.forEach { (sid, mode) ->
+            vm.setSpaceDisplayMode(sid, mode)
         }
         composeRule.waitForIdle()
 
@@ -321,23 +357,27 @@ class TimelinePerformanceBenchmarkTest {
 
         // 1) Vertical scroll (30 frames)
         val netBeforeScroll = api.entriesRequests.get()
+        val actBeforeScroll = api.actionsRequests.get()
         val compBeforeScroll = screenCompositionCalls.get()
         val scrollDeltas = List(15) { -32f } + List(15) { 32f }
         val (scrollTimes, _) = dispatchSingleMoveSequence(root, cx, cy, scrollDeltas)
         val compScroll = screenCompositionCalls.get() - compBeforeScroll
         val netScroll = api.entriesRequests.get() - netBeforeScroll
+        assertEquals(0, api.actionsRequests.get() - actBeforeScroll)
 
         // 2) Pinch zoom inside loaded window (24 frames)
         val netBeforePinch = api.entriesRequests.get()
+        val actBeforePinch = api.actionsRequests.get()
         val compBeforePinch = screenCompositionCalls.get()
         val spans = (0..12).map { 140f + it * 18f } + (1..12).map { 356f - it * 16f }
         val (pinchTimes, _) = dispatchPinchSequence(root, cx, cy, spans)
         val compPinch = screenCompositionCalls.get() - compBeforePinch
         val netPinch = api.entriesRequests.get() - netBeforePinch
+        assertEquals(0, api.actionsRequests.get() - actBeforePinch)
 
         // 3) Midnight crossing (scroll across 00:00 in both directions)
         val dec7Late = Instant.parse("2026-12-07T23:45:00Z").toEpochMilli()
-        vm.onViewportGestureUpdate(dec7Late, vm.viewportState.value.dpPerSecond, false)
+        vm.jumpToTimeMs(dec7Late)
         composeRule.waitForIdle()
         val netBeforeMidnight = api.entriesRequests.get()
         val compBeforeMidnight = screenCompositionCalls.get()
@@ -369,5 +409,17 @@ class TimelinePerformanceBenchmarkTest {
     @Test
     fun benchmark_hundreds_seconds_long_fixture() {
         runBenchmark("hundreds_seconds_long_fixture", denseHundredsFixture())
+    }
+
+    @Test
+    fun benchmark_hundreds_block_mode_fixture() {
+        runBenchmark(
+            fixtureName = "hundreds_block_mode_fixture",
+            entries = denseHundredsFixture(),
+            initialSpaceModes = mapOf(
+                "s1" to com.example.domain.SpaceDisplayMode.BLOCK,
+                "s2" to com.example.domain.SpaceDisplayMode.ON
+            )
+        )
     }
 }
