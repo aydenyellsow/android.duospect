@@ -428,5 +428,53 @@ class AndroidActivitySignalSource(
                 }
             }
         }
+
+        fun createOverlaySettingsIntent(context: Context): Intent {
+            val packageScoped = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.fromParts("package", context.packageName, null)
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (packageScoped.resolveActivity(context.packageManager) != null) {
+                return packageScoped
+            }
+            val generic = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (generic.resolveActivity(context.packageManager) != null) {
+                return generic
+            }
+            return Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null)
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
     }
 }
+
+interface IslandSystemAccessChecker {
+    fun canDrawOverlays(): Boolean
+    fun isScreenInteractiveAndUnlocked(): Boolean
+}
+
+class AndroidIslandSystemAccessChecker(
+    context: Context
+) : IslandSystemAccessChecker {
+    private val appContext = context.applicationContext
+
+    override fun canDrawOverlays(): Boolean {
+        return Settings.canDrawOverlays(appContext)
+    }
+
+    override fun isScreenInteractiveAndUnlocked(): Boolean {
+        val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val keyguardManager = appContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val isInteractive = powerManager?.isInteractive ?: true
+        val isLocked = keyguardManager?.isKeyguardLocked ?: false
+        return isInteractive && !isLocked
+    }
+}
+

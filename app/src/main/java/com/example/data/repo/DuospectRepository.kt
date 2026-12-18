@@ -1053,6 +1053,31 @@ class DuospectRepository(
         }
     }
 
+    /**
+     * Checks the server for an already-created Retrospect matching [input] in [input.spaceId],
+     * used to reconcile uncertain timeouts or interrupted retries without creating duplicates.
+     */
+    suspend fun findMatchingRetrospectEntry(input: ValidatedEntryInput): EntryItem? {
+        val startIso = input.startTime.minusSeconds(1L).toString()
+        val endIso = input.endTime.plusSeconds(1L).toString()
+        val entries = fetchAllEntriesForSpace(
+            spaceId = input.spaceId,
+            startIso = startIso,
+            endIso = endIso,
+            maxPages = 5
+        )
+        return entries.firstOrNull { candidate ->
+            if (candidate.space_id != input.spaceId) return@firstOrNull false
+            if (candidate.action_id != input.actionId) return@firstOrNull false
+            if (candidate.mode != input.mode) return@firstOrNull false
+            val candidateLabel = candidate.label?.trim()?.ifEmpty { null }
+            if (candidateLabel != input.label) return@firstOrNull false
+            val cStart = TimelineEngine.parseInstantOrNull(candidate.start_time)
+            val cEnd = TimelineEngine.parseInstantOrNull(candidate.end_time)
+            cStart == input.startTime && cEnd == input.endTime
+        }
+    }
+
     suspend fun updateEntry(existing: EntryItem, input: ValidatedEntryInput): WriteOutcome<EntryItem> {
         return try {
             val updated = api.updateEntry(EntryValidator.buildUpdatePayload(existing, input))

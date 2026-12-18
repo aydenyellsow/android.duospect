@@ -15,14 +15,9 @@ import androidx.compose.runtime.remember
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.data.api.OkHttpDuospectApi
-import com.example.data.auth.KeystoreEncryptedSessionStore
-import com.example.data.auth.OAuthManager
-import com.example.data.prefs.SharedPreferencesSpacePresentationStore
-import com.example.data.repo.DuospectRepository
 import com.example.data.tracker.AndroidActivitySignalSource
 import com.example.tracker.ActivityTrackingService
-import com.example.tracker.DuospectTrackerHolder
+import com.example.tracker.DuospectAppContainer
 import com.example.ui.AuthUiState
 import com.example.ui.DuospectViewModel
 import com.example.ui.EntrySheetState
@@ -35,8 +30,6 @@ import com.example.ui.components.TimelineHeaderScrollState
 import com.example.ui.screens.SignInScreen
 import com.example.ui.screens.TimelineScreen
 import com.example.ui.theme.DuospectTheme
-import okhttp3.OkHttpClient
-import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
 
@@ -78,8 +71,9 @@ class MainActivity : ComponentActivity() {
                     is AuthUiState.SignedIn -> {
                         val viewportState by viewModel.viewportState.collectAsStateWithLifecycle()
                         val trackerSnapshot by viewModel.trackerSnapshot.collectAsStateWithLifecycle()
+                        val trackerSaveState by viewModel.trackerSaveState.collectAsStateWithLifecycle()
+                        val islandState by viewModel.islandState.collectAsStateWithLifecycle()
                         val isTrackerSheetOpen by viewModel.isTrackerSheetOpen.collectAsStateWithLifecycle()
-                        val carouselPageRequest by viewModel.carouselPageRequest.collectAsStateWithLifecycle()
                         val currentUserId = auth.profile?.id ?: auth.userId
                         val formSpaceId = (sheetState as? EntrySheetState.Form)?.form?.selectedSpaceId
                         val headerScrollState = remember {
@@ -112,26 +106,45 @@ class MainActivity : ComponentActivity() {
                             onOpenActionManager = { viewModel.openActionManager() },
                             onOpenSpaceManager = { viewModel.openSpaceManager() },
                             onSearchClick = viewModel::openEntrySearch,
-                            trackerSnapshot = trackerSnapshot,
-                            isTrackerSheetOpen = isTrackerSheetOpen,
-                            carouselPageRequest = carouselPageRequest,
-                            onOpenTrackerSheet = viewModel::openTrackerSheet,
-                            onCurrentProspectClick = { summary ->
-                                if (summary != null) {
-                                    viewModel.openEntryDetail(summary.record.spaceEntry)
-                                } else {
-                                    viewModel.requestSmoothReturnToNow()
+                            islandState = islandState,
+                            onSetIslandEnabled = { desired -> viewModel.setIslandEnabled(desired) },
+                            onOpenOverlaySettings = {
+                                try {
+                                    startActivity(
+                                        AndroidActivitySignalSource.createOverlaySettingsIntent(
+                                            this@MainActivity
+                                        )
+                                    )
+                                } catch (_: ActivityNotFoundException) {
                                 }
                             },
+                            onOpenUsageAccessSettings = {
+                                try {
+                                    startActivity(
+                                        AndroidActivitySignalSource.createUsageAccessSettingsIntent(
+                                            this@MainActivity
+                                        )
+                                    )
+                                } catch (_: ActivityNotFoundException) {
+                                }
+                            },
+                            onRecheckSpecialAccess = viewModel::recheckSpecialAccessPermissions,
                             headerScrollState = headerScrollState
                         )
 
                         if (isTrackerSheetOpen) {
                             ActivityTrackerSheet(
                                 snapshot = trackerSnapshot,
+                                saveState = trackerSaveState,
                                 onDismiss = viewModel::closeTrackerSheet,
-                                onStartTracking = viewModel::startActivityTracking,
+                                onStartTracking = { viewModel.startActivityTracking() },
                                 onFinishSession = viewModel::finishActivitySession,
+                                onSelectPendingRun = viewModel::selectTrackerPendingRun,
+                                onSelectSaveSpace = viewModel::selectTrackerSaveSpace,
+                                onSelectSaveAction = viewModel::selectTrackerSaveAction,
+                                onSaveAsRetrospect = viewModel::savePendingRunAsRetrospect,
+                                onRetryLoadSaveDestinations = viewModel::retryTrackerSaveDestinations,
+                                onRetryLoadSaveActions = viewModel::retryTrackerSaveActions,
                                 onOpenUsageAccessSettings = {
                                     try {
                                         startActivity(
@@ -142,7 +155,7 @@ class MainActivity : ComponentActivity() {
                                     } catch (_: ActivityNotFoundException) {
                                     }
                                 },
-                                onRecheckUsageAccess = viewModel::recheckUsageAccessPermission
+                                onRecheckUsageAccess = viewModel::recheckSpecialAccessPermissions
                             )
                         }
 
@@ -252,7 +265,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.setTrackerAppInForeground(true)
-        viewModel.recheckUsageAccessPermission()
+        viewModel.recheckSpecialAccessPermissions()
         viewModel.refreshActiveProspectNow()
         val data = intent?.data
         if (!isOAuthCallbackUri(data)) {
@@ -269,6 +282,27 @@ class MainActivity : ComponentActivity() {
         if (intent?.getBooleanExtra(ActivityTrackingService.EXTRA_OPEN_TRACKER_SHEET, false) == true) {
             intent.removeExtra(ActivityTrackingService.EXTRA_OPEN_TRACKER_SHEET)
             viewModel.openTrackerSheet()
+        }
+        val openEntryId = intent?.getStringExtra(ActivityTrackingService.EXTRA_OPEN_ENTRY_ID)
+        if (!openEntryId.isNullOrBlank()) {
+            val startMs = intent.getLongExtra(ActivityTrackingService.EXTRA_OPEN_ENTRY_START_MS, -1L)
+                .takeIf { it > 0L }
+            intent.removeExtra(ActivityTrackingService.EXTRA_OPEN_ENTRY_ID)
+            intent.removeExtra(ActivityTrackingService.EXTRA_OPEN_ENTRY_START_MS)
+            viewModel.openTimelineAtEntryFromIsland(openEntryId, startMs)
+        } else if (intent?.getBooleanExtra(ActivityTrackingService.EXTRA_OPEN_TODAY, false) == true) {
+            intent.removeExtra(ActivityTrackingService.EXTRA_OPEN_TODAY)
+            viewModel.openTimelineTodayFromIsland()
+        } else {
+            val openDateIso = intent?.getStringExtra(ActivityTrackingService.EXTRA_OPEN_DATE)
+            if (!openDateIso.isNullOrBlank()) {
+                intent.removeExtra(ActivityTrackingService.EXTRA_OPEN_DATE)
+                runCatching { java.time.LocalDate.parse(openDateIso) }
+                    .getOrNull()
+                    ?.let { targetDate ->
+                        viewModel.openTimelineAtDateFromIsland(targetDate)
+                    }
+            }
         }
         val data = intent?.data ?: return
         if (isOAuthCallbackUri(data)) {
@@ -304,33 +338,15 @@ private class DuospectViewModelFactory(
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
-        val httpClient = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
-            .build()
-
-        val sessionStore = KeystoreEncryptedSessionStore(context.applicationContext)
-        val oauthManager = OAuthManager(
-            httpClient = httpClient,
-            sessionStore = sessionStore,
-            apiBaseUrl = BuildConfig.DUOSPECT_API_BASE_URL,
-            fallbackAuthBaseUrl = BuildConfig.DUOSPECT_AUTH_BASE_URL,
-            redirectUri = BuildConfig.DUOSPECT_OAUTH_REDIRECT_URI
-        )
-        val api = OkHttpDuospectApi(
-            httpClient = httpClient,
-            baseUrl = BuildConfig.DUOSPECT_API_BASE_URL,
-            tokenProvider = { force -> oauthManager.getValidAccessToken(forceRefresh = force) }
-        )
-        val repository = DuospectRepository(api)
-        val spacePresentationStore = SharedPreferencesSpacePresentationStore(context.applicationContext)
-        val trackerController = DuospectTrackerHolder.get(context.applicationContext)
+        val container = DuospectAppContainer.get(context.applicationContext)
         return DuospectViewModel(
-            oauthManager = oauthManager,
-            repository = repository,
-            spacePresentationStore = spacePresentationStore,
-            trackerController = trackerController
+            oauthManager = container.oauthManager,
+            repository = container.repository,
+            spacePresentationStore = container.spacePresentationStore,
+            trackerController = container.trackerController,
+            destinationPrefsStore = container.destinationPrefsStore,
+            externalSaveCoordinator = container.saveCoordinator,
+            externalAuthExpiredEvents = container.authExpiredEvents
         ) as T
     }
 }

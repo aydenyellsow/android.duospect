@@ -1,6 +1,7 @@
 package com.example.domain.tracker
 
 import java.time.Instant
+import java.util.UUID
 import kotlin.math.abs
 
 /**
@@ -85,16 +86,19 @@ class ActivityTrackerEngine(
         } else {
             null
         }
+        val nextRunId = UUID.randomUUID().toString()
         state = state.copy(
             isTracking = true,
             runStartedAtWallMs = initialObservation.wallMs,
+            currentRunId = nextRunId,
             openSegment = newOpen,
             lastTrustedObservation = TrustedObservation(
                 wallMs = initialObservation.wallMs,
                 monoMs = initialObservation.monoMs,
                 appId = newOpen?.appId
             ),
-            currentRunTotals = emptyMap()
+            currentRunTotals = emptyMap(),
+            currentRunSegments = emptyList()
         )
         return state
     }
@@ -245,20 +249,139 @@ class ActivityTrackerEngine(
 
         val sortedTotals = sortedTotals(state.currentRunTotals)
         val totalDuration = sortedTotals.sumOf { it.durationMs }
+        val finishedUtc = Instant.ofEpochMilli(wallMs).toString()
         val review = SessionReview(
-            finishedAtUtc = Instant.ofEpochMilli(wallMs).toString(),
+            finishedAtUtc = finishedUtc,
             totalDurationMs = totalDuration,
             appTotals = sortedTotals
         )
 
+        val runSegments = state.currentRunSegments
+        val updatedPendingReviews = if (runSegments.isNotEmpty() && totalDuration > 0L) {
+            val startedWall = state.runStartedAtWallMs ?: runSegments.first().startWallMs
+            val pendingRun = PendingRunReview(
+                runId = state.currentRunId ?: UUID.randomUUID().toString(),
+                startedAtUtc = Instant.ofEpochMilli(startedWall).toString(),
+                finishedAtUtc = finishedUtc,
+                totalDurationMs = totalDuration,
+                appTotals = sortedTotals,
+                segments = runSegments
+            )
+            (state.pendingReviews + pendingRun).takeLast(PersistedTrackerState.MAX_PENDING_REVIEWS)
+        } else {
+            state.pendingReviews
+        }
+
         state = state.copy(
             isTracking = false,
             runStartedAtWallMs = null,
+            currentRunId = null,
             openSegment = null,
             lastTrustedObservation = null,
-            lastCompletedRunReview = review
+            currentRunSegments = emptyList(),
+            lastCompletedRunReview = review,
+            pendingReviews = updatedPendingReviews,
+            migratedLegacyReviewKey = legacyKeyFor(review)
         )
         return review
+    }
+
+    fun resetPartialProgressIfDestinationChanged(
+        runId: String,
+        spaceId: String,
+        actionId: String
+    ): Boolean {
+        val idx = state.pendingReviews.indexOfFirst { it.runId == runId }
+        if (idx < 0) return false
+        val target = state.pendingReviews[idx]
+        val hasProgress = target.confirmedEntryIdsBySegmentKey.isNotEmpty() ||
+            target.uncertainSegmentKeys.isNotEmpty() ||
+            target.targetSpaceIdForPartialSave != null ||
+            target.targetActionIdForPartialSave != null
+        val matchesCurrent = target.targetSpaceIdForPartialSave == spaceId &&
+            target.targetActionIdForPartialSave == actionId
+        if (!hasProgress && matchesCurrent) return false
+        if (hasProgress && matchesCurrent) return false
+
+        val updated = target.copy(
+            confirmedEntryIdsBySegmentKey = emptyMap(),
+            uncertainSegmentKeys = emptySet(),
+            targetSpaceIdForPartialSave = spaceId,
+            targetActionIdForPartialSave = actionId
+        )
+        val list = state.pendingReviews.toMutableList().apply { set(idx, updated) }
+        state = state.copy(pendingReviews = list)
+        return true
+    }
+
+    fun markSegmentUncertain(
+        runId: String,
+        segmentKey: String,
+        spaceId: String,
+        actionId: String
+    ): Boolean {
+        val idx = state.pendingReviews.indexOfFirst { it.runId == runId }
+        if (idx < 0) return false
+        val target = state.pendingReviews[idx]
+        if (target.confirmedEntryIdsBySegmentKey.containsKey(segmentKey)) return false
+        val updated = target.copy(
+            uncertainSegmentKeys = target.uncertainSegmentKeys + segmentKey,
+            targetSpaceIdForPartialSave = spaceId,
+            targetActionIdForPartialSave = actionId
+        )
+        if (updated == target) return false
+        val list = state.pendingReviews.toMutableList().apply { set(idx, updated) }
+        state = state.copy(pendingReviews = list)
+        return true
+    }
+
+    fun markSegmentConfirmed(
+        runId: String,
+        segmentKey: String,
+        entryId: String,
+        spaceId: String,
+        actionId: String
+    ): Boolean {
+        val idx = state.pendingReviews.indexOfFirst { it.runId == runId }
+        if (idx < 0) return false
+        val target = state.pendingReviews[idx]
+        val updatedConfirmed = target.confirmedEntryIdsBySegmentKey + (segmentKey to entryId)
+        val updatedUncertain = target.uncertainSegmentKeys - segmentKey
+        val updated = target.copy(
+            confirmedEntryIdsBySegmentKey = updatedConfirmed,
+            uncertainSegmentKeys = updatedUncertain,
+            targetSpaceIdForPartialSave = spaceId,
+            targetActionIdForPartialSave = actionId
+        )
+        val list = state.pendingReviews.toMutableList().apply { set(idx, updated) }
+        state = state.copy(pendingReviews = list)
+        return true
+    }
+
+    fun clearSegmentUncertain(runId: String, segmentKey: String): Boolean {
+        val idx = state.pendingReviews.indexOfFirst { it.runId == runId }
+        if (idx < 0) return false
+        val target = state.pendingReviews[idx]
+        if (!target.uncertainSegmentKeys.contains(segmentKey)) return false
+        val updated = target.copy(uncertainSegmentKeys = target.uncertainSegmentKeys - segmentKey)
+        val list = state.pendingReviews.toMutableList().apply { set(idx, updated) }
+        state = state.copy(pendingReviews = list)
+        return true
+    }
+
+    fun completeAndRemovePendingRun(runId: String): PendingRunReview? {
+        val existing = state.pendingReviews.firstOrNull { it.runId == runId } ?: return null
+        val remaining = state.pendingReviews.filterNot { it.runId == runId }
+        val nextLastReview = if (state.lastCompletedRunReview?.finishedAtUtc == existing.finishedAtUtc && remaining.isEmpty()) {
+            null
+        } else {
+            state.lastCompletedRunReview
+        }
+        state = state.copy(
+            pendingReviews = remaining,
+            lastCompletedRunReview = nextLastReview
+        )
+        return existing
     }
 
     fun buildLiveSnapshot(
@@ -303,6 +426,10 @@ class ActivityTrackerEngine(
             0L
         }
 
+        val latestIsEmpty = currentState.lastCompletedRunReview?.let {
+            it.totalDurationMs <= 0L || it.appTotals.isEmpty()
+        } ?: false
+
         return TrackerLiveSnapshot(
             isTracking = currentState.isTracking,
             isPaused = currentState.isTracking && open == null,
@@ -311,6 +438,8 @@ class ActivityTrackerEngine(
             currentAppTotalDurationMs = currentAppTotalMs,
             currentRunTotals = sortedTotals(mergedTotals),
             lastCompletedRunReview = currentState.lastCompletedRunReview,
+            pendingReviews = currentState.pendingReviews,
+            latestReviewIsEmptySession = latestIsEmpty,
             historySegmentCount = currentState.historySegments.size,
             storageWarning = storageWarning
         )
@@ -341,12 +470,14 @@ class ActivityTrackerEngine(
             durationMs = (prevTotal?.durationMs ?: 0L) + segment.durationMs
         )
 
+        val updatedRunSegments = state.currentRunSegments + segment
         val updatedHistory = (state.historySegments + segment)
             .takeLast(PersistedTrackerState.MAX_HISTORY_SEGMENTS)
 
         state = state.copy(
             openSegment = null,
             currentRunTotals = updatedRunTotals,
+            currentRunSegments = updatedRunSegments,
             historySegments = updatedHistory
         )
         return segment
@@ -396,7 +527,65 @@ class ActivityTrackerEngine(
         } else {
             raw.historySegments
         }
-        return raw.copy(historySegments = trimmedHistory)
+        val trimmedPending = if (raw.pendingReviews.size > PersistedTrackerState.MAX_PENDING_REVIEWS) {
+            raw.pendingReviews.takeLast(PersistedTrackerState.MAX_PENDING_REVIEWS)
+        } else {
+            raw.pendingReviews
+        }
+        val legacyReview = raw.lastCompletedRunReview
+        val shouldMigrateLegacy = legacyReview != null &&
+            legacyReview.totalDurationMs > 0L &&
+            legacyReview.appTotals.isNotEmpty() &&
+            trimmedPending.isEmpty() &&
+            raw.migratedLegacyReviewKey == null
+
+        if (!shouldMigrateLegacy) {
+            return raw.copy(
+                version = PersistedTrackerState.CURRENT_VERSION,
+                pendingReviews = trimmedPending,
+                historySegments = trimmedHistory
+            )
+        }
+
+        val migratedPending = when (val outcome = recoverLegacyReview(legacyReview!!, trimmedHistory)) {
+            is LegacyRecoveryOutcome.Recovered -> PendingRunReview(
+                runId = "legacy_${legacyReview.finishedAtUtc}",
+                startedAtUtc = outcome.segments.first().start,
+                finishedAtUtc = legacyReview.finishedAtUtc,
+                totalDurationMs = legacyReview.totalDurationMs,
+                appTotals = legacyReview.appTotals,
+                segments = outcome.segments,
+                isLegacyUnscoped = true,
+                legacyRecoveryUnavailableReason = null
+            )
+
+            is LegacyRecoveryOutcome.Unavailable -> PendingRunReview(
+                runId = "legacy_${legacyReview.finishedAtUtc}",
+                startedAtUtc = legacyReview.finishedAtUtc,
+                finishedAtUtc = legacyReview.finishedAtUtc,
+                totalDurationMs = legacyReview.totalDurationMs,
+                appTotals = legacyReview.appTotals,
+                segments = emptyList(),
+                isLegacyUnscoped = true,
+                legacyRecoveryUnavailableReason = outcome.reason
+            )
+        }
+
+        return raw.copy(
+            version = PersistedTrackerState.CURRENT_VERSION,
+            pendingReviews = listOf(migratedPending),
+            migratedLegacyReviewKey = legacyKeyFor(legacyReview),
+            historySegments = trimmedHistory
+        )
+    }
+
+    private fun legacyKeyFor(review: SessionReview): String {
+        return "${review.finishedAtUtc}|${review.totalDurationMs}|${review.appTotals.size}"
+    }
+
+    sealed interface LegacyRecoveryOutcome {
+        data class Recovered(val segments: List<ActivitySegment>) : LegacyRecoveryOutcome
+        data class Unavailable(val reason: String) : LegacyRecoveryOutcome
     }
 
     data class ObserveResult(
@@ -415,5 +604,78 @@ class ActivityTrackerEngine(
         const val MAX_OBSERVATION_GAP_MS = 5_000L
         const val MAX_CLOCK_DRIFT_MS = 2_000L
         const val IDLE_THRESHOLD_MS = 60_000L
+
+        /**
+         * Attempts conservative recovery of continuous intervals from legacy [historySegments] for a
+         * pre-update [SessionReview] that only stored per-app totals and finish time.
+         * Returns [LegacyRecoveryOutcome.Recovered] ONLY if a contiguous suffix of segments ending at or
+         * before [SessionReview.finishedAtUtc] has non-overlapping positive intervals that sum per app
+         * and overall to the exact review totals. Otherwise returns [LegacyRecoveryOutcome.Unavailable].
+         */
+        fun recoverLegacyReview(
+            review: SessionReview,
+            historySegments: List<ActivitySegment>
+        ): LegacyRecoveryOutcome {
+            if (review.totalDurationMs <= 0L || review.appTotals.isEmpty()) {
+                return LegacyRecoveryOutcome.Unavailable("No foreground usage recorded in this session.")
+            }
+            val finishedMs = runCatching { Instant.parse(review.finishedAtUtc).toEpochMilli() }.getOrNull()
+                ?: return LegacyRecoveryOutcome.Unavailable("Session finish timestamp is invalid.")
+
+            val expectedByApp = LinkedHashMap<String, Long>(review.appTotals.size)
+            for (item in review.appTotals) {
+                if (item.durationMs <= 0L) continue
+                expectedByApp[item.appId] = (expectedByApp[item.appId] ?: 0L) + item.durationMs
+            }
+            if (expectedByApp.isEmpty() || expectedByApp.values.sum() != review.totalDurationMs) {
+                return LegacyRecoveryOutcome.Unavailable("Session totals could not be reconciled with recorded intervals.")
+            }
+
+            val candidates = mutableListOf<ActivitySegment>()
+            for (seg in historySegments) {
+                val startMs = runCatching { seg.startWallMs }.getOrNull() ?: continue
+                val endMs = runCatching { seg.endWallMs }.getOrNull() ?: continue
+                if (endMs <= startMs || seg.durationMs <= 0L || (endMs - startMs) != seg.durationMs) continue
+                if (endMs <= finishedMs) {
+                    candidates.add(seg)
+                }
+            }
+            if (candidates.isEmpty()) {
+                return LegacyRecoveryOutcome.Unavailable("Exact start and end intervals for this earlier session are unavailable.")
+            }
+
+            val matchedReversed = mutableListOf<ActivitySegment>()
+            val accumByApp = LinkedHashMap<String, Long>()
+            var accumTotal = 0L
+            var nextStartMs = Long.MAX_VALUE
+
+            for (i in candidates.indices.reversed()) {
+                val seg = candidates[i]
+                val sMs = seg.startWallMs
+                val eMs = seg.endWallMs
+                if (eMs > nextStartMs) {
+                    return LegacyRecoveryOutcome.Unavailable("Recorded intervals overlap and cannot be reliably attributed to this session.")
+                }
+                val expectedForApp = expectedByApp[seg.appId]
+                    ?: return LegacyRecoveryOutcome.Unavailable("Earlier recorded intervals do not match this session's app totals.")
+                val nextForApp = (accumByApp[seg.appId] ?: 0L) + seg.durationMs
+                if (nextForApp > expectedForApp) {
+                    return LegacyRecoveryOutcome.Unavailable("Earlier recorded intervals exceed this session's app totals.")
+                }
+                accumByApp[seg.appId] = nextForApp
+                accumTotal += seg.durationMs
+                matchedReversed.add(seg)
+                nextStartMs = sMs
+                if (accumTotal == review.totalDurationMs) {
+                    break
+                }
+            }
+
+            if (accumTotal != review.totalDurationMs || accumByApp != expectedByApp) {
+                return LegacyRecoveryOutcome.Unavailable("Exact intervals for this earlier session were partially evicted or incomplete.")
+            }
+
+            return LegacyRecoveryOutcome.Recovered(matchedReversed.asReversed())
+        }
     }
 }

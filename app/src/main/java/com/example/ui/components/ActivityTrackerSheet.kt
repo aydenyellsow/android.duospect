@@ -47,10 +47,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
-import com.example.domain.tracker.AppUsageTotal
-import com.example.domain.tracker.SessionReview
 import com.example.domain.tracker.TrackerDurationFormatter
 import com.example.domain.tracker.TrackerLiveSnapshot
+import com.example.tracker.RetrospectSaveUiState
 import com.example.ui.theme.DuospectColors
 import com.example.ui.theme.JetBrainsMonoFamily
 
@@ -58,9 +57,16 @@ import com.example.ui.theme.JetBrainsMonoFamily
 @Composable
 fun ActivityTrackerSheet(
     snapshot: TrackerLiveSnapshot,
+    saveState: RetrospectSaveUiState = RetrospectSaveUiState(),
     onDismiss: () -> Unit,
     onStartTracking: () -> Unit,
     onFinishSession: () -> Unit,
+    onSelectPendingRun: (String) -> Unit = {},
+    onSelectSaveSpace: (String) -> Unit = {},
+    onSelectSaveAction: (String) -> Unit = {},
+    onSaveAsRetrospect: (String) -> Unit = {},
+    onRetryLoadSaveDestinations: () -> Unit = {},
+    onRetryLoadSaveActions: (String) -> Unit = {},
     onOpenUsageAccessSettings: () -> Unit,
     onRecheckUsageAccess: () -> Unit
 ) {
@@ -88,9 +94,16 @@ fun ActivityTrackerSheet(
         BackHandler(enabled = true) { onDismiss() }
         ActivityTrackerSheetContent(
             snapshot = snapshot,
+            saveState = saveState,
             onDismiss = onDismiss,
             onStartTracking = onStartTracking,
             onFinishSession = onFinishSession,
+            onSelectPendingRun = onSelectPendingRun,
+            onSelectSaveSpace = onSelectSaveSpace,
+            onSelectSaveAction = onSelectSaveAction,
+            onSaveAsRetrospect = onSaveAsRetrospect,
+            onRetryLoadSaveDestinations = onRetryLoadSaveDestinations,
+            onRetryLoadSaveActions = onRetryLoadSaveActions,
             onOpenUsageAccessSettings = onOpenUsageAccessSettings
         )
     }
@@ -99,9 +112,16 @@ fun ActivityTrackerSheet(
 @Composable
 fun ActivityTrackerSheetContent(
     snapshot: TrackerLiveSnapshot,
+    saveState: RetrospectSaveUiState = RetrospectSaveUiState(),
     onDismiss: () -> Unit,
     onStartTracking: () -> Unit,
     onFinishSession: () -> Unit,
+    onSelectPendingRun: (String) -> Unit = {},
+    onSelectSaveSpace: (String) -> Unit = {},
+    onSelectSaveAction: (String) -> Unit = {},
+    onSaveAsRetrospect: (String) -> Unit = {},
+    onRetryLoadSaveDestinations: () -> Unit = {},
+    onRetryLoadSaveActions: (String) -> Unit = {},
     onOpenUsageAccessSettings: () -> Unit
 ) {
     Column(
@@ -156,6 +176,9 @@ fun ActivityTrackerSheetContent(
             }
         }
 
+        val hasReviewToShow = snapshot.lastCompletedRunReview != null ||
+            snapshot.pendingReviews.isNotEmpty() ||
+            saveState.lastSavedConfirmation != null
         when {
             snapshot.isTracking -> {
                 ActiveTrackingSection(
@@ -165,12 +188,20 @@ fun ActivityTrackerSheetContent(
                 )
             }
 
-            snapshot.lastCompletedRunReview != null -> {
-                LastSessionReviewSection(
-                    review = snapshot.lastCompletedRunReview,
-                    hasUsageAccess = snapshot.hasUsageAccess,
+            hasReviewToShow -> {
+                TrackerReviewAndSaveSection(
+                    snapshot = snapshot,
+                    saveState = saveState,
+                    compact = false,
+                    onSelectPendingRun = onSelectPendingRun,
+                    onSelectSpace = onSelectSaveSpace,
+                    onSelectAction = onSelectSaveAction,
+                    onSaveAsRetrospect = onSaveAsRetrospect,
+                    onRetryLoadDestinations = onRetryLoadSaveDestinations,
+                    onRetryActionsForSpace = onRetryLoadSaveActions,
                     onStartTracking = onStartTracking,
-                    onOpenUsageAccessSettings = onOpenUsageAccessSettings
+                    onOpenUsageAccessSettings = onOpenUsageAccessSettings,
+                    onOpenDuospectApp = null
                 )
             }
 
@@ -217,7 +248,7 @@ private fun PreRunSection(
     }
 
     if (!hasUsageAccess) {
-        UsageAccessPromptCard(onOpenUsageAccessSettings = onOpenUsageAccessSettings)
+        TrackerUsageAccessCard(compact = false, onOpenUsageAccessSettings = onOpenUsageAccessSettings)
     } else {
         Button(
             onClick = onStartTracking,
@@ -318,7 +349,7 @@ private fun ActiveTrackingSection(
     }
 
     if (!snapshot.hasUsageAccess) {
-        UsageAccessPromptCard(onOpenUsageAccessSettings = onOpenUsageAccessSettings)
+        TrackerUsageAccessCard(compact = false, onOpenUsageAccessSettings = onOpenUsageAccessSettings)
     }
 
     if (snapshot.currentRunTotals.isNotEmpty()) {
@@ -328,7 +359,7 @@ private fun ActiveTrackingSection(
                 style = MaterialTheme.typography.labelMedium,
                 color = DuospectColors.TextMuted
             )
-            AppTotalsList(totals = snapshot.currentRunTotals)
+            TrackerAppTotalsList(totals = snapshot.currentRunTotals, compact = false)
         }
     }
 
@@ -356,193 +387,5 @@ private fun ActiveTrackingSection(
         )
         Spacer(modifier = Modifier.width(6.dp))
         Text(text = stringResource(R.string.finish_session))
-    }
-}
-
-@Composable
-private fun LastSessionReviewSection(
-    review: SessionReview,
-    hasUsageAccess: Boolean,
-    onStartTracking: () -> Unit,
-    onOpenUsageAccessSettings: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("tracker_review_section"),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = stringResource(R.string.last_session),
-                style = MaterialTheme.typography.titleMedium,
-                color = DuospectColors.TextPrimary
-            )
-            if (review.totalDurationMs > 0L) {
-                Text(
-                    text = TrackerDurationFormatter.formatDuration(review.totalDurationMs),
-                    style = MaterialTheme.typography.labelLarge.copy(
-                        fontFamily = JetBrainsMonoFamily,
-                        fontFeatureSettings = "tnum"
-                    ),
-                    color = DuospectColors.TextSecondary,
-                    maxLines = 1,
-                    softWrap = false
-                )
-            }
-        }
-
-        if (review.appTotals.isEmpty()) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = DuospectColors.SurfaceElevated,
-                border = BorderStroke(1.dp, DuospectColors.Hairline),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = stringResource(R.string.no_foreground_time_recorded),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = DuospectColors.TextSecondary,
-                    modifier = Modifier
-                        .padding(14.dp)
-                        .testTag("tracker_empty_review_text")
-                )
-            }
-        } else {
-            AppTotalsList(totals = review.appTotals)
-        }
-
-        HorizontalDivider(color = DuospectColors.Hairline)
-
-        Text(
-            text = stringResource(R.string.tracker_idle_note),
-            style = MaterialTheme.typography.bodySmall,
-            color = DuospectColors.TextMuted
-        )
-
-        if (!hasUsageAccess) {
-            UsageAccessPromptCard(onOpenUsageAccessSettings = onOpenUsageAccessSettings)
-        } else {
-            Button(
-                onClick = onStartTracking,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .defaultMinSize(minHeight = 48.dp)
-                    .testTag("tracker_start_button"),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = DuospectColors.PrimaryFill,
-                    contentColor = DuospectColors.OnPrimaryFill
-                )
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.PlayArrow,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(text = stringResource(R.string.start_another_run))
-            }
-        }
-    }
-}
-
-@Composable
-private fun AppTotalsList(totals: List<AppUsageTotal>) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = DuospectColors.SurfaceElevated,
-        border = BorderStroke(1.dp, DuospectColors.Hairline),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
-            totals.forEachIndexed { index, item ->
-                if (index > 0) {
-                    HorizontalDivider(color = DuospectColors.Hairline)
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 48.dp)
-                        .padding(horizontal = 14.dp, vertical = 10.dp)
-                        .semantics(mergeDescendants = true) {}
-                        .testTag("tracker_review_row_${item.appId}"),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = item.appName,
-                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                        color = DuospectColors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Text(
-                        text = TrackerDurationFormatter.formatDuration(item.durationMs),
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontFamily = JetBrainsMonoFamily,
-                            fontFeatureSettings = "tnum"
-                        ),
-                        color = DuospectColors.TextSecondary,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun UsageAccessPromptCard(
-    onOpenUsageAccessSettings: () -> Unit
-) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = DuospectColors.WarningSurface,
-        border = BorderStroke(1.dp, DuospectColors.WarningBorder),
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("tracker_usage_access_card")
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = stringResource(R.string.usage_access_needed_title),
-                style = MaterialTheme.typography.titleSmall,
-                color = DuospectColors.WarningText
-            )
-            Text(
-                text = stringResource(R.string.usage_access_needed_body),
-                style = MaterialTheme.typography.bodySmall,
-                color = DuospectColors.TextPrimary
-            )
-            OutlinedButton(
-                onClick = onOpenUsageAccessSettings,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .defaultMinSize(minHeight = 48.dp)
-                    .testTag("tracker_open_settings_button"),
-                border = BorderStroke(1.dp, DuospectColors.WarningBorder),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    contentColor = DuospectColors.WarningText
-                )
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Settings,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(text = stringResource(R.string.open_usage_access_settings))
-            }
-        }
     }
 }

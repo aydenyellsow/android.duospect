@@ -84,19 +84,49 @@ data class SessionReview(
 )
 
 @Serializable
+data class PendingRunReview(
+    val runId: String,
+    val startedAtUtc: String,
+    val finishedAtUtc: String,
+    val totalDurationMs: Long,
+    val appTotals: List<AppUsageTotal>,
+    val segments: List<ActivitySegment> = emptyList(),
+    val isLegacyUnscoped: Boolean = false,
+    val legacyRecoveryUnavailableReason: String? = null,
+    val confirmedEntryIdsBySegmentKey: Map<String, String> = emptyMap(),
+    val uncertainSegmentKeys: Set<String> = emptySet(),
+    val targetSpaceIdForPartialSave: String? = null,
+    val targetActionIdForPartialSave: String? = null
+) {
+    fun toSessionReview(): SessionReview = SessionReview(
+        finishedAtUtc = finishedAtUtc,
+        totalDurationMs = totalDurationMs,
+        appTotals = appTotals
+    )
+
+    val confirmedSegmentCount: Int
+        get() = confirmedEntryIdsBySegmentKey.size
+}
+
+@Serializable
 data class PersistedTrackerState(
     val version: Int = CURRENT_VERSION,
     val isTracking: Boolean = false,
     val runStartedAtWallMs: Long? = null,
+    val currentRunId: String? = null,
     val openSegment: OpenActivitySegment? = null,
     val lastTrustedObservation: TrustedObservation? = null,
     val currentRunTotals: Map<String, AppUsageTotal> = emptyMap(),
+    val currentRunSegments: List<ActivitySegment> = emptyList(),
     val lastCompletedRunReview: SessionReview? = null,
+    val pendingReviews: List<PendingRunReview> = emptyList(),
+    val migratedLegacyReviewKey: String? = null,
     val historySegments: List<ActivitySegment> = emptyList()
 ) {
     companion object {
-        const val CURRENT_VERSION = 1
+        const val CURRENT_VERSION = 2
         const val MAX_HISTORY_SEGMENTS = 1_000
+        const val MAX_PENDING_REVIEWS = 20
     }
 }
 
@@ -108,6 +138,8 @@ data class TrackerLiveSnapshot(
     val currentAppTotalDurationMs: Long = 0L,
     val currentRunTotals: List<AppUsageTotal> = emptyList(),
     val lastCompletedRunReview: SessionReview? = null,
+    val pendingReviews: List<PendingRunReview> = emptyList(),
+    val latestReviewIsEmptySession: Boolean = false,
     val historySegmentCount: Int = 0,
     val storageWarning: String? = null
 )

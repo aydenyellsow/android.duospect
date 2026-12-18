@@ -31,4 +31,8 @@ object DuospectColors {
     val WarningSurface = Color(0xFF211C12)
     val WarningBorder = Color(0xFF5C4B28)
     val WarningText = Color(0xFFFCD34D)
+
+    val SuccessSurface = Color(0xFF0E221A)
+    val SuccessBorder = Color(0xFF215A43)
+    val SuccessText = Color(0xFF6EE7B7)
 }

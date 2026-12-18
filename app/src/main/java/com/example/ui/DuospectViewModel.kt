@@ -13,7 +13,9 @@ import com.example.data.model.EntryMode
 import com.example.data.model.Space
 import com.example.data.model.SpaceEntry
 import com.example.data.prefs.InMemorySpacePresentationStore
+import com.example.data.prefs.InMemoryTrackerDestinationPrefsStore
 import com.example.data.prefs.SpacePresentationStore
+import com.example.data.prefs.TrackerDestinationPrefsStore
 import com.example.data.repo.DuospectRepository
 import com.example.data.repo.WindowTimelineSnapshot
 import com.example.data.repo.WriteOutcome
@@ -28,6 +30,7 @@ import com.example.domain.DailySummaryEngine
 import com.example.domain.DailySummaryState
 import com.example.domain.EntrySearchEngine
 import com.example.domain.EntryValidator
+import com.example.domain.PersistedIslandProspectSnapshot
 import com.example.domain.SpaceBlock
 import com.example.domain.SpaceBlockEngine
 import com.example.domain.SpaceColorHelper
@@ -41,7 +44,10 @@ import com.example.domain.TimelineEngine
 import com.example.domain.TimelineRecord
 import com.example.domain.ValidationResult
 import com.example.domain.tracker.TrackerLiveSnapshot
+import com.example.tracker.ActivityRetrospectSaveCoordinator
 import com.example.tracker.ActivityTrackerController
+import com.example.tracker.DuospectIslandState
+import com.example.tracker.RetrospectSaveUiState
 import com.example.ui.components.HeaderCarouselTokens
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -50,6 +56,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -75,7 +82,10 @@ class DuospectViewModel(
     private val trackerController: ActivityTrackerController = ActivityTrackerController(
         store = InMemoryActivityTrackerStore(),
         signalSource = NoOpActivitySignalSource()
-    )
+    ),
+    private val destinationPrefsStore: TrackerDestinationPrefsStore = InMemoryTrackerDestinationPrefsStore(),
+    externalSaveCoordinator: ActivityRetrospectSaveCoordinator? = null,
+    externalAuthExpiredEvents: SharedFlow<String?>? = null
 ) : ViewModel() {
 
     private val _authState = MutableStateFlow<AuthUiState>(
@@ -139,6 +149,25 @@ class DuospectViewModel(
     val searchState: StateFlow<EntrySearchUiState> = _searchState.asStateFlow()
 
     val trackerSnapshot: StateFlow<TrackerLiveSnapshot> = trackerController.snapshot
+    val islandState: StateFlow<DuospectIslandState> = trackerController.islandState
+
+    private val saveCoordinator: ActivityRetrospectSaveCoordinator = externalSaveCoordinator
+        ?: ActivityRetrospectSaveCoordinator(
+            repository = repository,
+            trackerController = trackerController,
+            destinationPrefsStore = destinationPrefsStore,
+            isSignedInProvider = { oauthManager.hasActiveSession() || _authState.value is AuthUiState.SignedIn },
+            accountKeyProvider = {
+                val signed = _authState.value as? AuthUiState.SignedIn
+                signed?.profile?.id ?: signed?.userId ?: oauthManager.currentSession()?.userId
+            },
+            onAuthExpired = { msg ->
+                if (_authState.value is AuthUiState.SignedIn) {
+                    handleSessionExpired(msg)
+                }
+            }
+        )
+    val trackerSaveState: StateFlow<RetrospectSaveUiState> = saveCoordinator.state
 
     private val _isTrackerSheetOpen = MutableStateFlow(false)
     val isTrackerSheetOpen: StateFlow<Boolean> = _isTrackerSheetOpen.asStateFlow()
@@ -162,11 +191,15 @@ class DuospectViewModel(
     private var searchSessionSeq: Long = 0L
     private var carouselRequestSeq: Long = 0L
     private var pendingHighlightEntryId: String? = null
+    private var pendingCenterOnEntryId: String? = null
     private var lastLoadedStartChunk: Long? = null
     private var lastLoadedEndChunk: Long? = null
     private var activeLoadChunkRange: LongRange? = null
     private var lastTravelDirection: Int = 0
     private var recordsAtNow: List<TimelineRecord> = emptyList()
+    private var hasLoadedNowWindow: Boolean = false
+    private var hasNowWindowError: Boolean = false
+    private var nowWindowCoveredUntilMs: Long = Long.MIN_VALUE
 
     private var lastDisplayBuildRecordsRef: List<TimelineRecord>? = null
     private var lastDisplayBuildModes: Map<String, SpaceDisplayMode>? = null
@@ -188,18 +221,102 @@ class DuospectViewModel(
     private var completedSearchRangeKey: LoadedSearchRangeKey? = null
 
     init {
+        trackerController.updateSelectedTimelineDate(initialDate)
+        viewModelScope.launch {
+            saveCoordinator.savedTimelineEvents.collect { event ->
+                completedSearchRangeKey = null
+                val nowMs = clockNowMillis()
+                if (nowMs in (event.minStartMs - 1_000L)..(event.maxEndMs + 1_000L) ||
+                    !repository.isRangeLoadedSync(nowMs, nowMs)
+                ) {
+                    hasLoadedNowWindow = false
+                    recordsAtNow = emptyList()
+                }
+                if (_authState.value is AuthUiState.SignedIn) {
+                    refreshTimeline(refreshSpaces = false)
+                }
+            }
+        }
+        if (externalAuthExpiredEvents != null) {
+            viewModelScope.launch {
+                externalAuthExpiredEvents.collect { msg ->
+                    if (_authState.value is AuthUiState.SignedIn) {
+                        handleSessionExpired(msg)
+                    }
+                }
+            }
+        }
         if (oauthManager.hasActiveSession()) {
+            saveCoordinator.syncAuthState(true, oauthManager.currentSession()?.userId)
             loadProfileAndInitialWindow()
+        } else {
+            saveCoordinator.syncAuthState(false, null)
+            syncIslandProspectSnapshot()
         }
         if (trackerController.snapshot.value.isTracking) {
             startTrackerUiTicker()
         }
     }
 
-    // ---- Activity Tracker Controls ----
+    // ---- Duospect Island & Activity Tracker Controls ----
+
+    fun setIslandEnabled(enabled: Boolean): Boolean {
+        return trackerController.setIslandEnabled(enabled)
+    }
+
+    fun recheckSpecialAccessPermissions() {
+        trackerController.refreshPermissionAndResumeServiceIfNeeded()
+    }
+
+    private fun dismissInAppOverlaysForNavigation() {
+        searchLoadJob?.cancel()
+        _sheetState.value = EntrySheetState.Closed
+        _actionManagerState.value = ActionManagerState.Closed
+        _spaceManagerState.value = SpaceManagerState.Closed
+        _searchState.update { it.copy(isOpen = false) }
+        _isTrackerSheetOpen.value = false
+    }
+
+    fun openTimelineAtDateFromIsland(date: LocalDate) {
+        dismissInAppOverlaysForNavigation()
+        pendingHighlightEntryId = null
+        pendingCenterOnEntryId = null
+        jumpToDate(date)
+    }
+
+    fun openTimelineTodayFromIsland() {
+        dismissInAppOverlaysForNavigation()
+        pendingHighlightEntryId = null
+        pendingCenterOnEntryId = null
+        jumpToNow()
+    }
+
+    fun openTimelineAtEntryFromIsland(entryId: String, entryStartMs: Long? = null) {
+        dismissInAppOverlaysForNavigation()
+        val loadedRecord = _timelineState.value.records.firstOrNull { it.spaceEntry.entry.id == entryId }
+            ?: recordsAtNow.firstOrNull { it.spaceEntry.entry.id == entryId }
+        if (loadedRecord != null) {
+            pendingCenterOnEntryId = null
+            showEntryOnTimeline(loadedRecord.spaceEntry, enableOffSpaceIfNeeded = true)
+            return
+        }
+
+        pendingHighlightEntryId = entryId
+        pendingCenterOnEntryId = entryId
+        val fallbackCandidate = trackerController.currentProspectSnapshot()
+            .candidates
+            .firstOrNull { it.entryId == entryId }
+        val focusMs = entryStartMs?.takeIf { it > 0L }
+            ?: fallbackCandidate?.startMs
+            ?: clockNowMillis()
+        val vp = _viewportState.value
+        val targetTopMs = focusMs - (vp.visibleDurationMs() * 0.35).roundToLong()
+        jumpToTimeMs(targetTopMs)
+    }
 
     fun openTrackerSheet() {
         trackerController.refreshPermissionAndResumeServiceIfNeeded()
+        saveCoordinator.ensureDestinationsLoaded(forceRefresh = false)
         _isTrackerSheetOpen.value = true
     }
 
@@ -220,18 +337,44 @@ class DuospectViewModel(
         refreshActiveProspectNow()
     }
 
-    fun startActivityTracking() {
+    fun startActivityTracking(): Boolean {
         val started = trackerController.startTracking()
         if (started) {
             _carouselPageRequest.value = HeaderCarouselTokens.PAGE_ACTIVITY to ++carouselRequestSeq
             startTrackerUiTicker()
         }
+        return started
     }
 
     fun finishActivitySession() {
         trackerUiTickerJob?.cancel()
         trackerUiTickerJob = null
         trackerController.finishSession()
+        saveCoordinator.ensureDestinationsLoaded(forceRefresh = false)
+    }
+
+    fun selectTrackerPendingRun(runId: String) {
+        saveCoordinator.selectPendingRun(runId)
+    }
+
+    fun selectTrackerSaveSpace(spaceId: String) {
+        saveCoordinator.selectSpace(spaceId)
+    }
+
+    fun selectTrackerSaveAction(actionId: String) {
+        saveCoordinator.selectAction(actionId)
+    }
+
+    fun savePendingRunAsRetrospect(runId: String) {
+        saveCoordinator.savePendingRun(runId)
+    }
+
+    fun retryTrackerSaveDestinations() {
+        saveCoordinator.ensureDestinationsLoaded(forceRefresh = true)
+    }
+
+    fun retryTrackerSaveActions(spaceId: String) {
+        saveCoordinator.retryLoadActions(spaceId)
     }
 
     private fun startTrackerUiTicker() {
@@ -257,6 +400,7 @@ class DuospectViewModel(
         if (updated != st.activeProspect) {
             _timelineState.update { it.copy(activeProspect = updated) }
         }
+        syncIslandProspectSnapshot()
     }
 
     private fun resolveActiveProspectForState(
@@ -267,13 +411,56 @@ class DuospectViewModel(
         val nowMs = clockNowMillis()
         if (repository.isRangeLoadedSync(nowMs, nowMs)) {
             recordsAtNow = records
+            hasLoadedNowWindow = true
+            nowWindowCoveredUntilMs = max(nowWindowCoveredUntilMs, nowMs + DuospectRepository.DEFAULT_BUFFER_MS)
         }
-        val sourceRecords = if (recordsAtNow.isNotEmpty()) recordsAtNow else records
+        val sourceRecords = if (hasLoadedNowWindow) recordsAtNow else records
         return CurrentProspectResolver.resolve(
             records = sourceRecords,
             spaceModes = spaceModes,
             nowMs = nowMs,
             zoneId = zoneId
+        )
+    }
+
+    private fun syncIslandProspectSnapshot() {
+        val authSignedIn = _authState.value is AuthUiState.SignedIn
+        val st = _timelineState.value
+        if (!authSignedIn) {
+            trackerController.updateProspectSnapshot(
+                PersistedIslandProspectSnapshot(
+                    authSignedIn = false,
+                    hasLoadedNowWindow = false,
+                    hasNowWindowError = false,
+                    zoneId = st.zoneId.id
+                )
+            )
+            return
+        }
+
+        if (!hasLoadedNowWindow && !hasNowWindowError) {
+            val existing = trackerController.currentProspectSnapshot()
+            if (existing.authSignedIn && existing.hasLoadedNowWindow && !existing.hasNowWindowError) {
+                return
+            }
+        }
+
+        val nowMs = clockNowMillis()
+        val sourceRecords = if (hasLoadedNowWindow) recordsAtNow else st.records
+        val candidates = CurrentProspectResolver.extractCandidates(
+            records = sourceRecords,
+            spaceModes = st.spaceModes
+        )
+        trackerController.updateProspectSnapshot(
+            PersistedIslandProspectSnapshot(
+                authSignedIn = true,
+                hasLoadedNowWindow = hasLoadedNowWindow,
+                hasNowWindowError = hasNowWindowError,
+                coveredUntilMs = if (hasLoadedNowWindow && !st.hasNoSpaces) nowWindowCoveredUntilMs else Long.MIN_VALUE,
+                syncedAtWallMs = nowMs,
+                zoneId = st.zoneId.id,
+                candidates = candidates
+            )
         )
     }
 
@@ -302,6 +489,7 @@ class DuospectViewModel(
                 val session = oauthManager.handleAuthorizationCallback(uri)
                 clearTimelineMemory()
                 _authState.value = AuthUiState.SignedIn(userId = session.userId)
+                saveCoordinator.syncAuthState(true, session.userId)
                 loadProfileAndInitialWindow()
             } catch (e: CancellationException) {
                 throw e
@@ -340,6 +528,8 @@ class DuospectViewModel(
         viewModelScope.launch { clearTimelineMemory() }
         _authError.value = null
         _authState.value = AuthUiState.SignedOut
+        saveCoordinator.syncAuthState(false, null)
+        syncIslandProspectSnapshot()
     }
 
     fun onViewportMeasured(viewportHeightDp: Float) {
@@ -437,6 +627,7 @@ class DuospectViewModel(
                 nextDaySummary = nextSum
             )
         }
+        trackerController.updateSelectedTimelineDate(topDate)
         if (_authState.value is AuthUiState.SignedIn && !dayLoaded) {
             scheduleWindowLoad(debounceMs = 40L, direction = dir)
         }
@@ -474,6 +665,7 @@ class DuospectViewModel(
                 nextDaySummary = nextSum
             )
         }
+        trackerController.updateSelectedTimelineDate(date)
         scheduleWindowLoadIfNeeded(debounceMs = 0L, direction = dir)
     }
 
@@ -544,6 +736,7 @@ class DuospectViewModel(
                 nextDaySummary = nextSum
             )
         }
+        trackerController.updateSelectedTimelineDate(targetDate)
         val reqStart = min(targetTop - DuospectRepository.DEFAULT_BUFFER_MS, dayStart)
         val reqEnd = max(targetEnd + DuospectRepository.DEFAULT_BUFFER_MS, (dayEnd - 1L).coerceAtLeast(dayStart))
         if (!repository.isRangeLoadedSync(reqStart, reqEnd)) {
@@ -603,6 +796,7 @@ class DuospectViewModel(
                 activeProspect = resolvedProspect
             )
         }
+        syncIslandProspectSnapshot()
     }
 
     fun zoomByFactor(factor: Double, anchorRatioY: Float = 0.5f) {
@@ -687,6 +881,7 @@ class DuospectViewModel(
                         clearTimelineMemory()
                     }
                     _authState.value = AuthUiState.SignedIn(profile = profile, userId = profile.id)
+                    saveCoordinator.syncAuthState(true, profile.id)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -913,6 +1108,40 @@ class DuospectViewModel(
                     )
                 }
 
+                val centerTargetId = pendingCenterOnEntryId
+                if (centerTargetId != null) {
+                    val matchedRecord = snapshot.records.firstOrNull { it.spaceEntry.entry.id == centerTargetId }
+                    if (matchedRecord != null) {
+                        pendingCenterOnEntryId = null
+                        val entrySpaceMode = resolvedModes[matchedRecord.spaceEntry.entry.space_id] ?: SpaceDisplayMode.ON
+                        if (entrySpaceMode == SpaceDisplayMode.OFF) {
+                            showEntryOnTimeline(matchedRecord.spaceEntry, enableOffSpaceIfNeeded = true)
+                        } else {
+                            val blockStartMs = if (entrySpaceMode == SpaceDisplayMode.BLOCK) {
+                                displayItems.filterIsInstance<TimelineDisplayItem.Block>()
+                                    .firstOrNull { b -> b.block.records.any { it.spaceEntry.entry.id == centerTargetId } }
+                                    ?.block?.startMs ?: matchedRecord.startMs
+                            } else {
+                                matchedRecord.startMs
+                            }
+                            val vp = _viewportState.value
+                            val desiredTopMs = blockStartMs - (vp.visibleDurationMs() * 0.35).roundToLong()
+                            if (kotlin.math.abs(desiredTopMs - vp.topTimeMs) > 60_000L) {
+                                jumpToTimeMs(desiredTopMs)
+                            }
+                        }
+                    }
+                }
+
+                val nowMs = clockNowMillis()
+                if (repository.isRangeLoadedSync(nowMs, nowMs)) {
+                    recordsAtNow = snapshot.records
+                    hasLoadedNowWindow = true
+                    hasNowWindowError = snapshot.visibleAllFailedError != null || snapshot.visibleFailures.isNotEmpty()
+                    nowWindowCoveredUntilMs = max(nowWindowCoveredUntilMs, nowMs + DuospectRepository.DEFAULT_BUFFER_MS)
+                }
+                syncIslandProspectSnapshot()
+
                 val targetSpaceIds = if (forceRefreshActions) {
                     snapshot.spaces.map { it.id }
                 } else {
@@ -930,6 +1159,9 @@ class DuospectViewModel(
                 lastBuiltDisplayItems = emptyList()
                 pendingHighlightEntryId = null
                 recordsAtNow = emptyList()
+                hasLoadedNowWindow = true
+                hasNowWindowError = false
+                nowWindowCoveredUntilMs = Long.MIN_VALUE
                 _timelineState.update { st ->
                     val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
                         activeDate = st.activeDate,
@@ -960,9 +1192,11 @@ class DuospectViewModel(
                         activeProspect = null
                     )
                 }
+                syncIslandProspectSnapshot()
             }
 
             is WindowTimelineSnapshot.SpacesFailure -> {
+                hasNowWindowError = true
                 _timelineState.update { st ->
                     val (prevSum, curSum, nextSum) = computeAdjacentSummariesMemoized(
                         activeDate = st.activeDate,
@@ -981,6 +1215,7 @@ class DuospectViewModel(
                         nextDaySummary = nextSum
                     )
                 }
+                syncIslandProspectSnapshot()
             }
         }
     }
@@ -1119,6 +1354,7 @@ class DuospectViewModel(
                     nextDaySummary = nextSum
                 )
             }
+            trackerController.updateSelectedTimelineDate(nextDate)
         }
     }
 
@@ -2237,6 +2473,7 @@ class DuospectViewModel(
                                 }
                                 actionsCache[saved.space_id] = updatedList
                                 publishActionsToTimelineState()
+                                saveCoordinator.notifySpacesOrActionsMutated()
 
                                 val returnDraft = form.returnToEntryDraft
                                 if (existing == null && returnDraft != null) {
@@ -2338,6 +2575,7 @@ class DuospectViewModel(
                         val remaining = actionsCache[spaceId].orEmpty().filterNot { it.id == actionId }
                         actionsCache[spaceId] = remaining
                         publishActionsToTimelineState()
+                        saveCoordinator.notifySpacesOrActionsMutated()
 
                         val latestMgr = (_actionManagerState.value as? ActionManagerState.Open) ?: current
                         _actionManagerState.value = latestMgr.copy(
@@ -2653,6 +2891,7 @@ class DuospectViewModel(
                             )
                         }
                         refreshTimeline(refreshSpaces = true)
+                        saveCoordinator.notifySpacesOrActionsMutated()
                         val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
                         _spaceManagerState.value = latest.copy(
                             dialog = SpaceDialogState.None,
@@ -2722,6 +2961,7 @@ class DuospectViewModel(
                             )
                         }
                         refreshTimeline(refreshSpaces = true)
+                        saveCoordinator.notifySpacesOrActionsMutated()
                         val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
                         _spaceManagerState.value = latest.copy(
                             dialog = SpaceDialogState.None,
@@ -2839,6 +3079,7 @@ class DuospectViewModel(
                 ) {
                     is WriteOutcome.Success -> {
                         val updated = outcome.value
+                        saveCoordinator.notifySpacesOrActionsMutated()
                         val vp = _viewportState.value
                         val updatedSnap = repository.currentSnapshot(vp.topTimeMs, vp.visibleEndTimeMs())
                         if (updatedSnap != null) {
@@ -2926,6 +3167,7 @@ class DuospectViewModel(
                             )
                         }
                         refreshTimeline(refreshSpaces = true)
+                        saveCoordinator.notifySpacesOrActionsMutated()
                         val latest = _spaceManagerState.value as? SpaceManagerState.Open ?: return@launch
                         _spaceManagerState.value = latest.copy(subScreen = SpaceManagerSubScreen.List)
                     }
@@ -2964,6 +3206,7 @@ class DuospectViewModel(
         oauthManager.signOut()
         viewModelScope.launch { clearTimelineMemory() }
         _authState.value = AuthUiState.SignedOut
+        saveCoordinator.syncAuthState(false, null)
         _authError.value = message ?: "Your session expired. Please sign in again."
     }
 
@@ -2984,6 +3227,9 @@ class DuospectViewModel(
         completedSearchRangeKey = null
         pendingHighlightEntryId = null
         recordsAtNow = emptyList()
+        hasLoadedNowWindow = false
+        hasNowWindowError = false
+        nowWindowCoveredUntilMs = Long.MIN_VALUE
         _isTrackerSheetOpen.value = false
         _carouselPageRequest.value = null
         _sheetState.value = EntrySheetState.Closed
@@ -2991,6 +3237,7 @@ class DuospectViewModel(
         _spaceManagerState.value = SpaceManagerState.Closed
         _searchState.value = EntrySearchUiState()
         _timelineState.value = TimelineUiState(zoneId = zoneProvider())
+        syncIslandProspectSnapshot()
     }
 
     private fun earliestInvalidStep(errors: Map<String, String>): EntryFormStep {

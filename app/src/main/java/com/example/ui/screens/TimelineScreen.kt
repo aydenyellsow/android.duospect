@@ -1,6 +1,11 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -43,15 +48,19 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,23 +69,28 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.data.model.Profile
 import com.example.data.model.SpaceEntry
-import com.example.domain.ActiveProspectSummary
 import com.example.domain.SpaceBlock
 import com.example.domain.SpaceDisplayMode
 import com.example.domain.TimelineRecord
-import com.example.domain.tracker.TrackerLiveSnapshot
+import com.example.tracker.DuospectIslandState
 import com.example.ui.TimelineUiState
 import com.example.ui.TimelineViewportState
 import com.example.ui.components.AnchoredDateHeaderAndCalendar
@@ -127,12 +141,11 @@ fun TimelineScreen(
     onOpenActionManager: () -> Unit = {},
     onOpenSpaceManager: () -> Unit = {},
     onSearchClick: () -> Unit = {},
-    trackerSnapshot: TrackerLiveSnapshot = TrackerLiveSnapshot(),
-    isTrackerSheetOpen: Boolean = false,
-    carouselPageRequest: Pair<Int, Long>? = null,
-    onOpenTrackerSheet: () -> Unit = {},
-    onCurrentProspectClick: (ActiveProspectSummary?) -> Unit = {},
-    isCarouselAccessibilityFocusedOverride: Boolean = false,
+    islandState: DuospectIslandState = DuospectIslandState(),
+    onSetIslandEnabled: (Boolean) -> Unit = {},
+    onOpenOverlaySettings: () -> Unit = {},
+    onOpenUsageAccessSettings: () -> Unit = {},
+    onRecheckSpecialAccess: () -> Unit = {},
     headerScrollState: TimelineHeaderScrollState = remember {
         TimelineHeaderScrollState(viewportState.topTimeMs, viewportState.visibleDurationMs())
     },
@@ -159,7 +172,6 @@ fun TimelineScreen(
         color = DuospectColors.Background
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-            val containerMaxWidth = maxWidth
             val containerMaxHeight = maxHeight
             val headerHeight = DuospectHeaderTokens.resolveHeaderHeight(maxHeight)
             val fadeOverlap = DuospectHeaderTokens.FadeOverlap
@@ -340,18 +352,13 @@ fun TimelineScreen(
                             .zIndex(3f)
                     )
 
-                    // Anchored date pill, inline expanding calendar, and compact two-page Current/Activity carousel
+                    // Anchored date pill and inline expanding calendar (carousel lives exclusively on Duospect Island)
                     AnchoredDateHeaderAndCalendar(
                         activeDate = state.activeDate,
                         todayDate = todayDate,
                         dateLabel = dateLabel,
-                        activeProspect = state.activeProspect,
-                        trackerSnapshot = trackerSnapshot,
                         isCalendarExpanded = isCalendarExpanded,
-                        isTrackerSheetOpen = isTrackerSheetOpen,
-                        carouselPageRequest = carouselPageRequest,
                         maxAvailableHeight = (containerMaxHeight - headerHeight + fadeOverlap).coerceAtLeast(240.dp),
-                        maxAvailableWidth = containerMaxWidth,
                         backdropState = backdropState,
                         useBackdropBlur = useBackdropBlur,
                         onToggleCalendar = { isCalendarExpanded = !isCalendarExpanded },
@@ -360,12 +367,6 @@ fun TimelineScreen(
                             isCalendarExpanded = false
                             onJumpToDate(chosenDate)
                         },
-                        onCurrentProspectClick = onCurrentProspectClick,
-                        onOpenTrackerSheet = {
-                            isCalendarExpanded = false
-                            onOpenTrackerSheet()
-                        },
-                        isCarouselAccessibilityFocusedOverride = isCarouselAccessibilityFocusedOverride,
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(top = headerHeight - fadeOverlap)
@@ -390,6 +391,24 @@ fun TimelineScreen(
         val accountSheetState = rememberModalBottomSheetState(
             skipPartiallyExpanded = true
         )
+        val context = LocalContext.current
+        val lifecycleOwner = LocalLifecycleOwner.current
+        val notificationPermissionLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { _ -> }
+
+        DisposableEffect(lifecycleOwner) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    onRecheckSpecialAccess()
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(observer)
+            }
+        }
+
         ModalBottomSheet(
             onDismissRequest = { showAccountSheet = false },
             sheetState = accountSheetState,
@@ -416,6 +435,26 @@ fun TimelineScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = DuospectColors.TextSecondary
                 )
+
+                DuospectIslandProfileSection(
+                    islandState = islandState,
+                    onToggleIsland = { desired ->
+                        if (desired && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!granted) {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }
+                        onSetIslandEnabled(desired)
+                    },
+                    onOpenOverlaySettings = onOpenOverlaySettings,
+                    onOpenUsageAccessSettings = onOpenUsageAccessSettings
+                )
+
+                HorizontalDivider(color = DuospectColors.Hairline)
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -911,3 +950,215 @@ private fun EmptyStateCard(
         }
     }
 }
+
+@Composable
+private fun DuospectIslandProfileSection(
+    islandState: DuospectIslandState,
+    onToggleIsland: (Boolean) -> Unit,
+    onOpenOverlaySettings: () -> Unit,
+    onOpenUsageAccessSettings: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = DuospectColors.SurfaceElevated,
+        border = BorderStroke(
+            1.dp,
+            if (islandState.isIslandEnabled) DuospectColors.BorderStrong else DuospectColors.Hairline
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("profile_island_section")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.duospect_island),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = DuospectColors.TextPrimary
+                    )
+                    val summaryText = when {
+                        islandState.isIslandEnabled && !islandState.hasUsageAccess ->
+                            stringResource(R.string.island_partial_ready_hint)
+                        islandState.isIslandEnabled && islandState.isTracking ->
+                            "${stringResource(R.string.island_active_hint)} ${stringResource(R.string.tracking_active)}."
+                        islandState.isIslandEnabled ->
+                            stringResource(R.string.island_active_hint)
+                        else -> stringResource(R.string.island_off_hint)
+                    }
+                    Text(
+                        text = summaryText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = DuospectColors.TextSecondary,
+                        modifier = Modifier.testTag("island_status_message")
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = islandState.isIslandEnabled,
+                    onCheckedChange = { desired -> onToggleIsland(desired) },
+                    enabled = islandState.canDrawOverlays || islandState.isIslandEnabled,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = DuospectColors.OnPrimaryFill,
+                        checkedTrackColor = DuospectColors.PrimaryFill,
+                        uncheckedThumbColor = DuospectColors.TextSecondary,
+                        uncheckedTrackColor = DuospectColors.SurfaceHover,
+                        uncheckedBorderColor = DuospectColors.BorderMuted
+                    ),
+                    modifier = Modifier.testTag("island_enable_switch")
+                )
+            }
+
+            if (islandState.overlayNeedsAttention || (!islandState.canDrawOverlays && !islandState.isIslandEnabled)) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = DuospectColors.WarningSurface,
+                    border = BorderStroke(1.dp, DuospectColors.WarningBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("island_overlay_warning")
+                ) {
+                    Text(
+                        text = stringResource(R.string.island_restore_overlay_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = DuospectColors.WarningText,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            if (islandState.usageNeedsAttention && !islandState.hasUsageAccess) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = DuospectColors.WarningSurface,
+                    border = BorderStroke(1.dp, DuospectColors.WarningBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("island_usage_warning")
+                ) {
+                    Text(
+                        text = stringResource(R.string.island_restore_usage_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = DuospectColors.WarningText,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            HorizontalDivider(color = DuospectColors.Hairline)
+
+            SpecialAccessControlRow(
+                title = stringResource(R.string.island_overlay_title),
+                body = stringResource(R.string.island_overlay_body),
+                isGranted = islandState.canDrawOverlays,
+                rowTestTag = "island_overlay_permission_row",
+                buttonTestTag = "island_overlay_settings_button",
+                onOpenSettings = onOpenOverlaySettings
+            )
+
+            HorizontalDivider(color = DuospectColors.Hairline)
+
+            SpecialAccessControlRow(
+                title = stringResource(R.string.island_usage_title),
+                body = stringResource(R.string.island_usage_body),
+                isGranted = islandState.hasUsageAccess,
+                rowTestTag = "island_usage_access_row",
+                buttonTestTag = "island_usage_settings_button",
+                onOpenSettings = onOpenUsageAccessSettings
+            )
+        }
+    }
+}
+
+@Composable
+private fun SpecialAccessControlRow(
+    title: String,
+    body: String,
+    isGranted: Boolean,
+    rowTestTag: String,
+    buttonTestTag: String,
+    onOpenSettings: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(rowTestTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = DuospectColors.TextPrimary
+                )
+                Surface(
+                    shape = CircleShape,
+                    color = if (isGranted) {
+                        DuospectColors.SurfaceHover
+                    } else {
+                        DuospectColors.WarningSurface
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (isGranted) DuospectColors.BorderStrong else DuospectColors.WarningBorder
+                    )
+                ) {
+                    Text(
+                        text = if (isGranted) {
+                            stringResource(R.string.island_permission_granted)
+                        } else {
+                            stringResource(R.string.island_permission_not_granted)
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isGranted) DuospectColors.TextPrimary else DuospectColors.WarningText,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
+            Text(
+                text = body,
+                style = MaterialTheme.typography.bodySmall,
+                color = DuospectColors.TextSecondary
+            )
+        }
+
+        OutlinedButton(
+            onClick = onOpenSettings,
+            modifier = Modifier
+                .defaultMinSize(minHeight = 48.dp)
+                .testTag(buttonTestTag),
+            border = BorderStroke(
+                1.dp,
+                if (isGranted) DuospectColors.BorderMuted else DuospectColors.BorderStrong
+            ),
+            colors = ButtonDefaults.outlinedButtonColors(
+                contentColor = DuospectColors.TextPrimary
+            )
+        ) {
+            Text(
+                text = if (isGranted) "Settings" else stringResource(R.string.island_open_settings),
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 1
+            )
+        }
+    }
+}
+
